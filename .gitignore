@@ -1,0 +1,22 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging & build artifacts
+dist/
+build/
+*.spec
+*.exe
+*.zip
+
+# Secrets & local files
+.env
+.env.*
+.DS_Store
+Thumbs.db
