@@ -5,7 +5,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop-0078d4.svg)](#打包与分发)
 [![License](https://img.shields.io/badge/License-MIT-slate.svg)](LICENSE)
 
-面向**律所、企业法务与资本市场团队**的 **100% 本地离线** 文档脱敏桌面工具。  
+面向**律所、企业法务**的 **100% 本地离线** 文档脱敏桌面工具。  
 零云端 API 调用、不覆盖原始文件，解决「把合同 / 章程 / 招股书 / 法律文书交给外部 AI 前的合规脱敏与一键还原」刚需。
 
 ```mermaid
