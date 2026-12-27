@@ -211,6 +211,14 @@ _EN_PREFIX_STRIP = re.compile(
     re.IGNORECASE,
 )
 
+# Split off preceding legal-clause fragments (e.g. "星海科技同意将其持有的云图数据股份有限公司")
+# Uses explicit Simplified/Traditional clause connectors so real company names stay intact.
+_COMPANY_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:(?:同意|拟|擬)?(?:将其?|將其?|转让其?|轉讓其?|出售其?|收购其?|收購其?)?"
+    r"(?:所?持有|所?拥有|所?擁有|所?控制|收购|收購|设立|設立|投资|投資|委托|委託|聘请|聘請|聘用|指定|下属|下屬|管理|运营|營運|出具|涉及|关于|關於)的|"
+    r"(?:同意将|同意將|拟将|擬將|拟收购|擬收購|转让予|轉讓予|转让给|轉讓給|支付给|支付給|以及|或者))"
+)
+
 # Trim common legal prefixes accidentally captured before a Chinese company name
 _COMPANY_PREFIX_STRIP = re.compile(
     r"^(?:本协议由|本合同由|本协议|本合同|协议由|合同由|发行人系|发行人为|由|向|与|和|及|至|为|系|给|经|被|归|就|在|于|从|自|对|将|委托|授权|转让给|支付给|签署|甲方|乙方|丙方|丁方|出让方|受让方|委托人|受托人|股东|控股股东|关联方|卖方|买方|出租方|承租方|借款人|贷款人|保证人|担保人|发行人|本公司|公司|单位|名称|开户行|开户银行|账户名|户名|收款人|付款人|住所地位于|住所位于|注册于|地址为|注册地址|住所|[（(][一二三四五六七八九十甲乙丙丁出让受让委托受托]{1,4}[）)])[:：\s、，,。；;]*"
@@ -344,6 +352,15 @@ def _clean_company_match(raw: str, start: int) -> tuple[str, int, int] | None:
             tail = cleaned.split(sep)[-1].strip()
             if len(tail) >= 4:
                 cleaned = tail
+    # Strip trailing legal-clause fragment such as "X公司同意将其持有的Y股份有限公司"
+    clause_matches = list(_COMPANY_CLAUSE_SPLIT_RE.finditer(cleaned))
+    if clause_matches:
+        tail = cleaned[clause_matches[-1].end() :].strip()
+        if len(tail) >= 4 and not re.fullmatch(
+            r"(?:有限公司|股份有限公司|有限责任公司|合伙企业|有限合伙企业|律师事务所|会计师事务所|集团|商业银行|农村商业银行|研究院)",
+            tail,
+        ):
+            cleaned = tail
     while True:
         new_cleaned = _COMPANY_PREFIX_STRIP.sub("", cleaned)
         if new_cleaned == cleaned:

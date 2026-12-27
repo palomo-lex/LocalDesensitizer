@@ -1,3 +1,3 @@
 """Local offline data desensitization tool for AI compliance."""
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"

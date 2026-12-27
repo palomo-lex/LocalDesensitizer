@@ -1,6 +1,6 @@
 [project]
 name = "local-desensitizer"
-version = "0.1.1"
+version = "0.1.2"
 description = "100% local offline desktop data desensitization tool for enterprise and law firm AI compliance"
 requires-python = ">=3.12"
 dependencies = [

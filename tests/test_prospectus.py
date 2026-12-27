@@ -11,9 +11,10 @@ import zipfile
 from fastapi.testclient import TestClient
 
 from desensitizer.api import app
+from desensitizer.engine.detector import detect_entities
 from desensitizer.engine.presets import extract_defined_aliases, is_whitelisted_entity
 from desensitizer.gate import _build_deep_docx_bytes, run_gate
-from desensitizer.models import PresetMode, RedactionOptions
+from desensitizer.models import EntityCategory, PresetMode, RedactionOptions
 from desensitizer.parsers.docx_proc import redact_docx, restore_docx
 from desensitizer.parsers.text_proc import redact_text_file
 
@@ -108,3 +109,20 @@ def test_hard_gate_cli_passes():
     assert proc.returncode == 0
     payload = json.loads(proc.stdout)
     assert payload["status"] == "pass"
+
+
+def test_company_prefix_clause_stripping():
+    text = (
+        "星海科技同意将其持有的云图数据股份有限公司（以下简称“云图数据”）15%股权转让予明德投资。\n"
+        "本公司拟收购华联网络科技有限公司；发行人投资设立的星辰实业有限公司均纳入范围。\n"
+        "合法名称保持完整：星海创新科技有限公司、明德投资合伙企业（有限合伙）。"
+    )
+    opts = RedactionOptions(preset=PresetMode.IPO_PROSPECTUS, auto_extract_aliases=True)
+    ents = detect_entities(text, opts)
+    companies = {e.value for e in ents if e.category == EntityCategory.COMPANY}
+    assert "云图数据股份有限公司" in companies
+    assert "华联网络科技有限公司" in companies
+    assert "星辰实业有限公司" in companies
+    assert "星海创新科技有限公司" in companies
+    assert "明德投资合伙企业（有限合伙）" in companies
+    assert not any("同意将其持有" in c or "拟收购" in c or "投资设立的" in c for c in companies)
