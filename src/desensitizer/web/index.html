@@ -3,21 +3,30 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>本地合规脱敏工具</title>
+  <title>本地合规脱敏</title>
+  <link rel="icon" href="/static/app.ico">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+  <div id="dragOverlay" class="drag-overlay hidden">
+    <div class="drag-overlay-box">
+      <div class="drag-overlay-icon">📥</div>
+      <div class="drag-overlay-title">松开鼠标，添加到待脱敏队列</div>
+      <div class="drag-overlay-sub">支持 Word / Excel / PPT / PDF / 图片 / TXT / MD（自动跳过 ~$ 临时文件）</div>
+    </div>
+  </div>
+
   <header class="topbar">
     <div class="brand">
-      <div class="logo">🛡️</div>
+      <img src="/static/app_icon.png" alt="" class="logo-img">
       <div>
-        <h1>本地合规脱敏工具</h1>
-        <p class="subtitle">企业与律所 AI 合规预处理 · 合同 / 章程 / 表格 / PDF / 扫描件</p>
+        <h1>本地合规脱敏</h1>
+        <p class="subtitle">合同 / 招股书 / 表格 / PDF / 扫描件 · AI 审阅前本地预处理</p>
       </div>
     </div>
     <div class="offline-badge">
       <span class="dot"></span>
-      100% 本地离线运行 · 零数据外传
+      100% 本地离线 · 零数据外传
     </div>
   </header>
 
@@ -29,76 +38,114 @@
 
     <!-- Tab 1: 文件脱敏 -->
     <section id="tab-redact" class="tab-panel active">
-      <div class="card">
+      <div class="card main-card">
+        <!-- 拖拽区 + 批量文件列表（一体化） -->
         <div id="dropzone" class="dropzone">
           <input id="fileInput" type="file" multiple accept=".docx,.xlsx,.pptx,.pdf,.txt,.md,.png,.jpg,.jpeg,.bmp,.webp,.tif,.tiff" hidden>
           <input id="folderInput" type="file" webkitdirectory multiple hidden>
-          <div class="dz-icon">📄</div>
-          <div class="dz-title">拖拽单个或多个文件到此处，或点击批量选择</div>
-          <div class="dz-desc">支持批量统一编号：Word (.docx) · Excel (.xlsx) · PPT (.pptx) · PDF (.pdf，含扫描件 OCR) · 文本 (.txt/.md) · 图片</div>
-          <div class="dz-tools">
-            <button type="button" id="btnPickFolder" class="btn ghost small dz-folder-btn">📁 选择整个文件夹</button>
-          </div>
-          <div id="selectedFile" class="selected-file hidden"></div>
-        </div>
 
-        <div class="preset-bar">
-          <span class="opt-title" style="margin:0;">场景预设</span>
-          <div class="preset-pills">
-            <button type="button" class="preset-pill active" data-preset="general">常规合同 / 章程</button>
-            <button type="button" class="preset-pill" data-preset="ipo_prospectus">IPO 招股书（港股 / A股）</button>
-            <button type="button" class="preset-pill" data-preset="legal_instrument">诉讼 / 法律文书</button>
-          </div>
-          <span id="presetHint" class="preset-hint">标准脱敏规则 · 零配置即用</span>
-        </div>
-
-        <div class="options-grid">
-          <div class="opt-block">
-            <div class="opt-title">检测类别</div>
-            <div class="checkbox-row">
-              <label><input type="checkbox" name="cat" value="COMPANY" checked> 企业/机构（中英）</label>
-              <label><input type="checkbox" name="cat" value="PERSON" checked> 自然人（中英）</label>
-              <label><input type="checkbox" name="cat" value="ID_CARD" checked> 身份证号</label>
-              <label><input type="checkbox" name="cat" value="HK_PASSPORT_ID"> 港澳/护照证件</label>
-              <label><input type="checkbox" name="cat" value="USCC" checked> 统一信用代码</label>
-              <label><input type="checkbox" name="cat" value="BANK_ACCOUNT" checked> 银行账号</label>
-              <label><input type="checkbox" name="cat" value="CASE_NUMBER"> 诉讼/仲裁案号</label>
-              <label><input type="checkbox" name="cat" value="IP_CERT_NO"> 证照/知产编号</label>
-              <label><input type="checkbox" name="cat" value="LAWYER_LICENSE"> 律师执业证号</label>
-              <label><input type="checkbox" name="cat" value="LICENSE_PLATE"> 车牌号</label>
-              <label><input type="checkbox" name="cat" value="PHONE" checked> 电话/手机</label>
-              <label><input type="checkbox" name="cat" value="EMAIL" checked> 电子邮箱</label>
-              <label><input type="checkbox" name="cat" value="ADDRESS" checked> 地址</label>
-              <label><input type="checkbox" name="cat" value="AMOUNT"> 金额/股本（可选）</label>
+          <div class="dz-main">
+            <div class="dz-icon">📄</div>
+            <div class="dz-copy">
+              <div class="dz-title">拖拽文件到这里（支持持续追加），或点击选择</div>
+              <div class="dz-desc">Word (.docx) · Excel (.xlsx) · PPT (.pptx) · PDF (含扫描件 OCR) · 文本 (.txt/.md) · 图片</div>
+            </div>
+            <div class="dz-tools">
+              <button type="button" id="btnLoadSample" class="btn ghost small" title="载入一份虚构的股权转让协议样本，立即体验完整流程">示例合同</button>
+              <button type="button" id="btnPickFiles" class="btn secondary small">+ 添加文件</button>
+              <button type="button" id="btnPickFolder" class="btn ghost small">📁 选择文件夹</button>
             </div>
           </div>
 
-          <div class="opt-block">
-            <div class="opt-title">输出与合规选项</div>
-            <div class="checkbox-row" style="margin-bottom:8px;">
-              <label><input type="radio" name="strategy" value="placeholder" checked> AI 可逆代号（<code>[公司A]</code>）</label>
-              <label><input type="radio" name="strategy" value="delivery_mask"> 对外交付掩码（<code>张某 / 138****8000</code>）</label>
+          <div id="fileQueueWrap" class="file-queue-wrap hidden">
+            <div class="file-queue-bar">
+              <span id="fileQueueSummary" class="queue-summary"></span>
+              <button type="button" id="btnClearFiles" class="btn-link">清空列表</button>
             </div>
-            <div class="checkbox-row">
-              <label><input type="checkbox" id="optAliases"> 自动联动「释义 / 以下简称」</label>
-              <label><input type="checkbox" id="optWhitelist" checked> 监管/公共机构白名单免脱敏</label>
-              <label><input type="checkbox" id="optStripMeta" checked> 擦除文档元数据（作者/公司/修改人）</label>
-              <label><input type="checkbox" id="optReversible" checked> 生成可逆映射表 (mapping.json)</label>
-              <label><input type="checkbox" id="optReport" checked> 生成合规脱敏报告</label>
-              <label><input type="checkbox" id="optOcr" checked> 扫描件/图片启用离线 OCR</label>
-              <label><input type="checkbox" id="optRedStamps" checked> 扫描件/图片自动遮盖红章</label>
-            </div>
-          </div>
-
-          <div class="opt-block full">
-            <div class="opt-title-row">
-              <div class="opt-title" style="margin:0;">补充自定义敏感词（可选，逗号或换行分隔，自动记住上次输入）</div>
-              <button type="button" id="btnResetPrefs" class="btn ghost small">重置偏好</button>
-            </div>
-            <textarea id="customTerms" rows="2" placeholder="例如：星海项目, 某控股简称, 甲方内部代号"></textarea>
+            <ul id="fileQueueList" class="file-queue-list"></ul>
           </div>
         </div>
 
+        <!-- 第一层：场景预设 + 输出策略 -->
+        <div class="config-strip">
+          <div class="config-row">
+            <span class="config-label">场景预设</span>
+            <div class="preset-pills">
+              <button type="button" class="preset-pill active" data-preset="general">常规合同 / 章程</button>
+              <button type="button" class="preset-pill" data-preset="ipo_prospectus">IPO 招股书（港股 / A股）</button>
+              <button type="button" class="preset-pill" data-preset="legal_instrument">诉讼 / 法律文书</button>
+            </div>
+            <span id="presetHint" class="preset-hint">标准脱敏规则 · 零配置即用</span>
+          </div>
+
+          <div class="config-row strategy-row">
+            <span class="config-label">脱敏策略</span>
+            <label class="radio-pill">
+              <input type="radio" name="strategy" value="placeholder" checked>
+              <span>AI 可逆代号 <code>[公司A]</code>（可还原）</span>
+            </label>
+            <label class="radio-pill">
+              <input type="radio" name="strategy" value="delivery_mask">
+              <span>对外交付掩码 <code>张某 / 138****8000</code>（不可逆）</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- 第二层：默认折叠的高级规则 -->
+        <details id="advPanel" class="adv-panel">
+          <summary class="adv-summary">
+            <span class="adv-summary-left">
+              <span class="adv-chevron">▸</span>
+              <span>自定义检测类别、合规开关与补充敏感词</span>
+            </span>
+            <span id="advSummaryMeta" class="adv-meta"></span>
+          </summary>
+
+          <div class="options-grid">
+            <div class="opt-block">
+              <div class="opt-title">检测类别</div>
+              <div class="checkbox-row">
+                <label><input type="checkbox" name="cat" value="COMPANY" checked> 企业/机构（中英）</label>
+                <label><input type="checkbox" name="cat" value="PERSON" checked> 自然人（中英）</label>
+                <label><input type="checkbox" name="cat" value="ID_CARD" checked> 身份证号</label>
+                <label><input type="checkbox" name="cat" value="HK_PASSPORT_ID"> 港澳/护照证件</label>
+                <label><input type="checkbox" name="cat" value="USCC" checked> 统一信用代码</label>
+                <label><input type="checkbox" name="cat" value="BANK_ACCOUNT" checked> 银行账号</label>
+                <label><input type="checkbox" name="cat" value="CASE_NUMBER"> 诉讼/仲裁案号</label>
+                <label><input type="checkbox" name="cat" value="IP_CERT_NO"> 证照/知产编号</label>
+                <label><input type="checkbox" name="cat" value="LAWYER_LICENSE"> 律师执业证号</label>
+                <label><input type="checkbox" name="cat" value="LICENSE_PLATE"> 车牌号</label>
+                <label><input type="checkbox" name="cat" value="PHONE" checked> 电话/手机</label>
+                <label><input type="checkbox" name="cat" value="EMAIL" checked> 电子邮箱</label>
+                <label><input type="checkbox" name="cat" value="ADDRESS" checked> 地址</label>
+                <label><input type="checkbox" name="cat" value="AMOUNT"> 金额/股本（可选）</label>
+              </div>
+            </div>
+
+            <div class="opt-block">
+              <div class="opt-title">合规与处理开关</div>
+              <div class="checkbox-row">
+                <label><input type="checkbox" id="optAliases"> 自动联动「释义 / 以下简称」</label>
+                <label><input type="checkbox" id="optWhitelist" checked> 监管/公共机构白名单免脱敏</label>
+                <label><input type="checkbox" id="optStripMeta" checked> 擦除文档元数据（作者/公司/修改人）</label>
+                <label><input type="checkbox" id="optReversible" checked> 生成可逆映射表 (mapping.json)</label>
+                <label><input type="checkbox" id="optReport" checked> 生成合规脱敏报告</label>
+                <label><input type="checkbox" id="optOcr" checked> 扫描件/图片启用离线 OCR</label>
+                <label><input type="checkbox" id="optRedStamps" checked> 扫描件/图片自动遮盖红章</label>
+              </div>
+            </div>
+
+            <div class="opt-block full">
+              <div class="opt-title-row">
+                <div class="opt-title" style="margin:0;">补充自定义敏感词（可选，逗号或换行分隔，自动记住上次输入）</div>
+                <button type="button" id="btnResetPrefs" class="btn ghost small">重置默认偏好</button>
+              </div>
+              <textarea id="customTerms" rows="2" placeholder="例如：星海项目, 某控股简称, 甲方内部代号"></textarea>
+            </div>
+          </div>
+        </details>
+
+        <!-- 主操作区 -->
         <div class="actions">
           <button id="btnAnalyze" class="btn secondary" disabled>扫描预览</button>
           <button id="btnRedact" class="btn primary" disabled>一键脱敏并导出 ZIP</button>
@@ -108,9 +155,21 @@
         <div id="progressWrap" class="progress-wrap hidden">
           <div class="progress-track"><div id="progressBar" class="progress-bar" style="width:0%"></div></div>
           <div id="progressText" class="progress-text">0%</div>
+          <span id="progressElapsed" class="progress-elapsed">0s</span>
+          <button type="button" id="btnCancelJob" class="btn ghost small cancel-btn">取消</button>
+        </div>
+
+        <div id="resultBanner" class="result-banner hidden">
+          <div class="result-icon">✅</div>
+          <div class="result-body">
+            <div id="resultTitle" class="result-title"></div>
+            <div id="resultDesc" class="result-desc"></div>
+          </div>
+          <button type="button" id="btnRedownload" class="btn secondary small hidden">再次下载</button>
         </div>
       </div>
 
+      <!-- 命中预览卡片 -->
       <div id="previewCard" class="card hidden">
         <div class="preview-header">
           <div>
@@ -118,9 +177,15 @@
             <p id="previewSummary" class="muted"></p>
           </div>
           <div class="preview-tools">
-            <button id="btnCheckAll" class="btn ghost small">全选</button>
-            <button id="btnUncheckAll" class="btn ghost small">全不选</button>
+            <span id="entityCheckCount" class="check-count"></span>
+            <button id="btnCheckAll" class="btn ghost small" title="勾选当前筛选结果">全选</button>
+            <button id="btnUncheckAll" class="btn ghost small" title="取消勾选当前筛选结果">全不选</button>
           </div>
+        </div>
+
+        <div class="preview-filters">
+          <input id="entitySearch" type="search" class="entity-search" placeholder="搜索原文或占位符（如 公司A / 张三）…">
+          <div id="entityFilterPills" class="filter-pills"></div>
         </div>
 
         <div class="table-wrap">
@@ -147,30 +212,44 @@
 
     <!-- Tab 2: 映射还原 -->
     <section id="tab-restore" class="tab-panel">
-      <div class="card">
-        <h2>第一步：载入映射表 (mapping.json)</h2>
+      <div class="card mapping-bar-card">
         <div class="mapping-row">
-          <input id="mappingInput" type="file" accept=".json">
-          <span id="mappingStatus" class="muted">尚未载入映射表</span>
+          <span class="config-label">第一步</span>
+          <strong>载入映射表（mapping.json）</strong>
+          <div id="mappingDrop" class="mini-dropzone" tabindex="0">
+            <input id="mappingInput" type="file" accept=".json" hidden>
+            <span class="mini-drop-icon">🔑</span>
+            <span id="mappingDropText" class="mini-drop-text">拖拽 mapping.json 到这里，或点击选择</span>
+          </div>
+          <span id="mappingStatus" class="muted" style="margin:0;">尚未载入映射表</span>
         </div>
       </div>
 
       <div class="restore-grid">
-        <div class="card">
+        <div class="card restore-card">
           <h2>方式 A：还原文本（粘贴 AI 回复）</h2>
-          <textarea id="restoreTextInput" rows="10" placeholder="粘贴包含 [公司A]、[自然人1] 等占位符的 AI 回复内容……"></textarea>
+          <textarea id="restoreTextInput" rows="7" placeholder="粘贴包含 [公司A]、[自然人1] 等占位符的 AI 回复内容……"></textarea>
           <div class="actions">
             <button id="btnRestoreText" class="btn primary">一键还原文本</button>
             <button id="btnCopyRestored" class="btn secondary">复制结果</button>
             <span id="restoreTextStatus" class="status-msg"></span>
           </div>
-          <textarea id="restoreTextOutput" rows="8" readonly placeholder="还原后的文本将显示在这里……"></textarea>
+          <textarea id="restoreTextOutput" rows="6" readonly placeholder="还原后的文本将显示在这里……"></textarea>
         </div>
 
-        <div class="card">
-          <h2>方式 B：还原文件（.docx / .xlsx / .pptx / .txt / .md）</h2>
-          <p class="muted">上传 AI 修改后的脱敏文档，系统将按映射表批量替换回真实名称并导出新文件（不覆盖原文件）。</p>
-          <input id="restoreFileInput" type="file" accept=".docx,.xlsx,.pptx,.txt,.md">
+        <div class="card restore-card">
+          <h2>方式 B：还原文件</h2>
+          <p class="muted">上传 AI 修改后的脱敏文档（.docx / .xlsx / .pptx / .txt / .md），按映射表批量替换回真实名称并导出新文件（不覆盖原文件）。</p>
+          <div id="restoreFileDrop" class="restore-file-box" tabindex="0">
+            <input id="restoreFileInput" type="file" accept=".docx,.xlsx,.pptx,.txt,.md" hidden>
+            <div class="restore-drop-inner">
+              <span class="mini-drop-icon">📄</span>
+              <div>
+                <div id="restoreFileText" class="mini-drop-text">拖拽待还原文件到这里，或点击选择</div>
+                <div class="mini-drop-sub">支持 .docx / .xlsx / .pptx / .txt / .md</div>
+              </div>
+            </div>
+          </div>
           <div class="actions">
             <button id="btnRestoreFile" class="btn primary">一键还原并下载文件</button>
             <span id="restoreFileStatus" class="status-msg"></span>

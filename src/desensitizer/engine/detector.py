@@ -27,6 +27,32 @@ def _get_pseg():
     return _PSEG
 
 _HAS_CJK_RE = re.compile(r"[\u4e00-\u9fa5]")
+_CJK_CHUNK_RE = re.compile(r"[\u4e00-\u9fa5]{2,}(?:·[\u4e00-\u9fa5]+)*")
+# High-frequency Traditional-only characters: jieba's Simplified dictionary treats them as OOV,
+# causing pure-Python Viterbi HMM to run 15x-400x slower on Traditional Chinese prospectuses.
+_TRAD_HINT_RE = re.compile(
+    r"[這個為們與於會發經國進對關時種點長問開實動書證業產資體處學場議價聯權還總萬億應標際條項規組單計結數線該說認調請導變異務構設質電報表號據轉獲環營層確歷顯銀廣賣買車馬鳥魚龍東網頁錄]"
+)
+
+
+@lru_cache(maxsize=8192)
+def _nr_in_chunk(chunk: str) -> Tuple[Tuple[str, int, int], ...]:
+    """Run jieba POS tagging on a CJK-only chunk and cache person-name spans.
+
+    Uses HMM=True on Simplified Chinese for full person-name recall, and switches
+    to HMM=False on chunks containing Traditional-only characters to avoid
+    catastrophic Viterbi slowdown on jieba's Simplified dictionary.
+    """
+    pseg = _get_pseg()
+    use_hmm = not bool(_TRAD_HINT_RE.search(chunk))
+    out: List[Tuple[str, int, int]] = []
+    pos = 0
+    for word, flag in pseg.cut(chunk, HMM=use_hmm):
+        wlen = len(word)
+        if flag == "nr":
+            out.append((word, pos, pos + wlen))
+        pos += wlen
+    return tuple(out)
 
 # Dynamic judicial / arbitration / notarial / public-body whitelist regex
 _JUDICIAL_WHITELIST_RE = re.compile(
@@ -294,6 +320,8 @@ _COMMON_SURNAMES: Set[str] = set(
     "毋沙乜养鞠须丰巢关蒯相查后荆红游竺权逯盖益桓公万俟司马上官欧阳夏"
     "侯诸葛闻人东方赫连皇甫尉迟公羊澹台公冶宗政濮阳淳于单于太叔申屠公"
     "孙仲孙轩辕令狐钟离宇文长孙慕容鲜于闾丘司徒司空亓官司寇"
+    # Common Traditional Chinese surnames
+    "張陳劉楊黃趙吳鄭孫許鄧謝羅韓蘇葉盧賈鍾韋莊譚賴蕭馬馮蔣沈歐蔡郭林何呂嚴華金魏陶姜戚鄒彭魯藍關溫簡"
 )
 
 
@@ -741,24 +769,21 @@ def detect_entities(
                     )
                 )
 
-        # Lightweight local NER via lazy-loaded jieba POS tagging (skip pure ASCII/numeric chunks)
+        # Lightweight local NER via lazy-loaded jieba POS tagging on cached CJK chunks only
         if _HAS_CJK_RE.search(text):
-            pseg = _get_pseg()
-            pos = 0
-            for word, flag in pseg.cut(text):
-                wlen = len(word)
-                if flag == "nr" and word not in excluded:
-                    if _is_plausible_person_name(word, strict_surname=True):
+            for cm in _CJK_CHUNK_RE.finditer(text):
+                base = cm.start()
+                for word, rel_s, rel_e in _nr_in_chunk(cm.group(0)):
+                    if word not in excluded and _is_plausible_person_name(word, strict_surname=True):
                         candidates.append(
                             DetectedEntity(
                                 category=EntityCategory.PERSON,
                                 value=word,
-                                start=pos,
-                                end=pos + wlen,
+                                start=base + rel_s,
+                                end=base + rel_e,
                                 source="jieba_nr",
                             )
                         )
-                pos += wlen
 
     return [
         ent

@@ -20,6 +20,7 @@ def analyze_file(
     options: RedactionOptions,
     session=None,
     shared_aliases: Optional[Dict[str, str]] = None,
+    progress_cb=None,
 ) -> AnalyzeResult:
     ext = Path(filename).suffix.lower()
     if ext in TEXT_EXTS:
@@ -41,7 +42,7 @@ def analyze_file(
     if ext == ".pdf":
         from desensitizer.parsers.pdf_proc import analyze_pdf
 
-        return analyze_pdf(data, options, session=session, shared_aliases=shared_aliases)
+        return analyze_pdf(data, options, session=session, shared_aliases=shared_aliases, progress_cb=progress_cb)
     if ext in IMAGE_EXTS:
         from desensitizer.parsers.ocr_proc import analyze_image
 
@@ -55,6 +56,7 @@ def redact_file(
     options: RedactionOptions,
     session=None,
     shared_aliases: Optional[Dict[str, str]] = None,
+    progress_cb=None,
 ) -> ProcessedResult:
     ext = Path(filename).suffix.lower()
     if ext in TEXT_EXTS:
@@ -76,7 +78,7 @@ def redact_file(
     if ext == ".pdf":
         from desensitizer.parsers.pdf_proc import redact_pdf
 
-        return redact_pdf(data, filename, options, session=session, shared_aliases=shared_aliases)
+        return redact_pdf(data, filename, options, session=session, shared_aliases=shared_aliases, progress_cb=progress_cb)
     if ext in IMAGE_EXTS:
         from desensitizer.parsers.ocr_proc import redact_image
 

@@ -1,9 +1,11 @@
-"""PDF (.pdf) processor supporting true text-stream redaction and scanned-page OCR."""
+"""PDF (.pdf) processor supporting true text-stream redaction, scanned-page OCR, caching, and page progress."""
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
-from typing import Dict, List, Optional
+import threading
+from typing import Callable, Dict, List, Optional, Tuple
 
 import pymupdf as fitz
 
@@ -17,10 +19,33 @@ from desensitizer.parsers.ocr_proc import _estimate_sub_bbox, detect_red_stamp_b
 
 _TEXT_PAGE_MIN_CHARS = 20
 _OCR_RENDER_DPI = 180
+_STAMP_RENDER_DPI = 120
+_MIN_STAMP_PX = 80
+_MIN_STAMP_PT = 36.0
+_MAX_OCR_CACHE_PAGES = 200
+
+ProgressCallback = Optional[Callable[[int, int, str], None]]
+
+# Bounded in-memory cache so "Scan Preview -> One-click Redact" reuses OCR & stamp results
+_CACHE_LOCK = threading.Lock()
+_OCR_CACHE: "OrderedDict[Tuple[str, int, int], tuple[list, float, float]]" = OrderedDict()
+_STAMP_CACHE: "OrderedDict[Tuple[str, int, int], tuple[list, float, float]]" = OrderedDict()
 
 
-def _is_scanned_page(page: fitz.Page) -> bool:
-    return len(page.get_text("text").strip()) < _TEXT_PAGE_MIN_CHARS
+def _cache_get(cache: OrderedDict, key: Tuple[str, int, int]):
+    with _CACHE_LOCK:
+        val = cache.get(key)
+        if val is not None:
+            cache.move_to_end(key)
+        return val
+
+
+def _cache_set(cache: OrderedDict, key: Tuple[str, int, int], val) -> None:
+    with _CACHE_LOCK:
+        cache[key] = val
+        cache.move_to_end(key)
+        while len(cache) > _MAX_OCR_CACHE_PAGES:
+            cache.popitem(last=False)
 
 
 def _render_page_png(page: fitz.Page, dpi: int = _OCR_RENDER_DPI) -> tuple[bytes, float, float]:
@@ -30,6 +55,84 @@ def _render_page_png(page: fitz.Page, dpi: int = _OCR_RENDER_DPI) -> tuple[bytes
     scale_x = page.rect.width / float(pix.width)
     scale_y = page.rect.height / float(pix.height)
     return pix.tobytes("png"), scale_x, scale_y
+
+
+def _page_has_substantive_image(page: fitz.Page) -> bool:
+    """Skip tiny header logos/icons so text-only PDFs avoid unnecessary full-page rendering."""
+    imgs = page.get_images(full=True)
+    if not imgs:
+        return False
+    for img in imgs:
+        xref = img[0]
+        width = img[2] if len(img) > 2 else 0
+        height = img[3] if len(img) > 3 else 0
+        if width and height and (width < _MIN_STAMP_PX or height < _MIN_STAMP_PX):
+            continue
+        try:
+            rects = page.get_image_rects(xref)
+        except Exception:
+            rects = []
+        if not rects:
+            return True
+        if any(r.width >= _MIN_STAMP_PT and r.height >= _MIN_STAMP_PT for r in rects):
+            return True
+    return False
+
+
+def _page_has_red_pixels_fast(page: fitz.Page) -> bool:
+    """Cheap 24-DPI RGB thumbnail probe to skip full-page OpenCV stamp detection on pages with no red ink."""
+    zoom = 24.0 / 72.0
+    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+    samples = pix.samples
+    # Check strided RGB pixels for red-dominant ink (R>=140, R-G>=55, R-B>=55)
+    mv = memoryview(samples)
+    total = len(mv)
+    hits = 0
+    for i in range(0, total - 2, 3):
+        r = mv[i]
+        if r >= 140 and (r - mv[i + 1]) >= 55 and (r - mv[i + 2]) >= 55:
+            hits += 1
+            if hits >= 6:
+                return True
+    return False
+
+
+def _get_cached_ocr(
+    doc_hash: str,
+    page_idx: int,
+    page: fitz.Page,
+    dpi: int = _OCR_RENDER_DPI,
+) -> tuple[list, float, float, Optional[bytes]]:
+    key = (doc_hash, page_idx, dpi)
+    cached = _cache_get(_OCR_CACHE, key)
+    if cached is not None:
+        boxes, sx, sy = cached
+        return boxes, sx, sy, None
+    png_bytes, sx, sy = _render_page_png(page, dpi=dpi)
+    boxes = ocr_image_bytes(png_bytes)
+    _cache_set(_OCR_CACHE, key, (boxes, sx, sy))
+    return boxes, sx, sy, png_bytes
+
+
+def _get_cached_stamps(
+    doc_hash: str,
+    page_idx: int,
+    page: fitz.Page,
+    dpi: int = _STAMP_RENDER_DPI,
+    png_bytes: Optional[bytes] = None,
+    sx: Optional[float] = None,
+    sy: Optional[float] = None,
+) -> tuple[list, float, float]:
+    key = (doc_hash, page_idx, dpi)
+    cached = _cache_get(_STAMP_CACHE, key)
+    if cached is not None:
+        return cached
+    if png_bytes is None or sx is None or sy is None:
+        png_bytes, sx, sy = _render_page_png(page, dpi=dpi)
+    stamps = detect_red_stamp_bboxes(png_bytes)
+    val = (stamps, sx, sy)
+    _cache_set(_STAMP_CACHE, key, val)
+    return val
 
 
 def _open_pdf_safe(data: bytes) -> fitz.Document:
@@ -48,8 +151,10 @@ def analyze_pdf(
     options: RedactionOptions,
     session: Optional[RedactionSession] = None,
     shared_aliases: Optional[Dict[str, str]] = None,
+    progress_cb: ProgressCallback = None,
 ) -> AnalyzeResult:
     opts = effective_options(options)
+    doc_hash = sha256_bytes(data)
     doc = _open_pdf_safe(data)
     sess = session or RedactionSession(strategy=opts.strategy)
     hits_before = sess.total_hits
@@ -57,22 +162,30 @@ def analyze_pdf(
     snippets: List[str] = []
 
     try:
+        total_pages = len(doc)
+        # Extract text once per page and reuse for alias scanning, scanned-page detection, and entity detection
+        page_texts = [p.get_text("text") for p in doc]
         aliases: Dict[str, str] = dict(shared_aliases or {})
         if opts.auto_extract_aliases:
-            aliases.update(extract_defined_aliases("\n".join(p.get_text("text") for p in doc)))
-        for page in doc:
-            if _is_scanned_page(page):
+            aliases.update(extract_defined_aliases("\n".join(page_texts)))
+
+        for page_idx, page in enumerate(doc, start=1):
+            text = page_texts[page_idx - 1]
+            is_scanned = len(text.strip()) < _TEXT_PAGE_MIN_CHARS and _page_has_substantive_image(page)
+            if progress_cb:
+                tag = " (OCR)" if (is_scanned and opts.enable_ocr) else ""
+                progress_cb(page_idx, total_pages, f"第 {page_idx}/{total_pages} 页{tag}")
+
+            if is_scanned:
                 if opts.enable_ocr:
                     ocr_pages += 1
-                    png_bytes, _, _ = _render_page_png(page)
-                    boxes = ocr_image_bytes(png_bytes)
+                    boxes, _, _, _ = _get_cached_ocr(doc_hash, page_idx, page)
                     for box in boxes:
                         entities = detect_entities(box.text, opts, extra_aliases=aliases)
                         redacted = sess.redact_text(box.text, entities)
                         if len("\n".join(snippets)) < 1200:
                             snippets.append(redacted)
             else:
-                text = page.get_text("text")
                 entities = detect_entities(text, opts, extra_aliases=aliases)
                 redacted = sess.redact_text(text, entities)
                 if len("\n".join(snippets)) < 1200:
@@ -98,8 +211,10 @@ def redact_pdf(
     options: RedactionOptions,
     session: Optional[RedactionSession] = None,
     shared_aliases: Optional[Dict[str, str]] = None,
+    progress_cb: ProgressCallback = None,
 ) -> ProcessedResult:
     opts = effective_options(options)
+    doc_hash = sha256_bytes(data)
     doc = _open_pdf_safe(data)
     sess = session or RedactionSession(strategy=opts.strategy)
     hits_before = sess.total_hits
@@ -108,17 +223,25 @@ def redact_pdf(
     all_redacted_text: List[str] = []
 
     try:
+        total_pages = len(doc)
+        page_texts = [p.get_text("text") for p in doc]
         aliases: Dict[str, str] = dict(shared_aliases or {})
         if opts.auto_extract_aliases:
-            aliases.update(extract_defined_aliases("\n".join(p.get_text("text") for p in doc)))
+            aliases.update(extract_defined_aliases("\n".join(page_texts)))
+
         for page_idx, page in enumerate(doc, start=1):
-            if _is_scanned_page(page):
+            text = page_texts[page_idx - 1]
+            is_scanned = len(text.strip()) < _TEXT_PAGE_MIN_CHARS and _page_has_substantive_image(page)
+            if progress_cb:
+                tag = " (OCR)" if (is_scanned and opts.enable_ocr) else ""
+                progress_cb(page_idx, total_pages, f"第 {page_idx}/{total_pages} 页{tag}")
+
+            if is_scanned:
                 if not opts.enable_ocr:
                     all_redacted_text.append(f"--- 第 {page_idx} 页（扫描页，未启用 OCR） ---")
                     continue
                 ocr_pages += 1
-                png_bytes, sx, sy = _render_page_png(page)
-                boxes = ocr_image_bytes(png_bytes)
+                boxes, sx, sy, png_bytes = _get_cached_ocr(doc_hash, page_idx, page)
                 page_lines: List[str] = []
                 for box in boxes:
                     entities = detect_entities(box.text, opts, extra_aliases=aliases)
@@ -142,8 +265,11 @@ def redact_pdf(
                         line_out = line_out[: ent.start] + entry.placeholder + line_out[ent.end :]
                     page_lines.append(line_out)
                 if opts.mask_red_stamps:
-                    for bx0, by0, bx1, by1 in detect_red_stamp_bboxes(png_bytes):
-                        rect = fitz.Rect(bx0 * sx, by0 * sy, bx1 * sx, by1 * sy)
+                    stamps, ssx, ssy = _get_cached_stamps(
+                        doc_hash, page_idx, page, dpi=_OCR_RENDER_DPI, png_bytes=png_bytes, sx=sx, sy=sy
+                    )
+                    for bx0, by0, bx1, by1 in stamps:
+                        rect = fitz.Rect(bx0 * ssx, by0 * ssy, bx1 * ssx, by1 * ssy)
                         page.add_redact_annot(
                             rect,
                             text="[STAMP]",
@@ -155,7 +281,6 @@ def redact_pdf(
                 page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
                 all_redacted_text.append(f"--- 第 {page_idx} 页 (OCR) ---\n" + "\n".join(page_lines))
             else:
-                text = page.get_text("text")
                 entities = detect_entities(text, opts, extra_aliases=aliases)
                 redacted_page_text = sess.redact_text(text, entities)
                 all_redacted_text.append(f"--- 第 {page_idx} 页 ---\n" + redacted_page_text)
@@ -175,13 +300,11 @@ def redact_pdf(
                             text_color=(1, 1, 1),
                             fontsize=7,
                         )
-                if seen_values:
-                    pass
                 page_has_stamp = False
-                if opts.mask_red_stamps and page.get_images():
-                    png_bytes, sx, sy = _render_page_png(page, dpi=120)
-                    for bx0, by0, bx1, by1 in detect_red_stamp_bboxes(png_bytes):
-                        rect = fitz.Rect(bx0 * sx, by0 * sy, bx1 * sx, by1 * sy)
+                if opts.mask_red_stamps and _page_has_substantive_image(page) and _page_has_red_pixels_fast(page):
+                    stamps, ssx, ssy = _get_cached_stamps(doc_hash, page_idx, page, dpi=_STAMP_RENDER_DPI)
+                    for bx0, by0, bx1, by1 in stamps:
+                        rect = fitz.Rect(bx0 * ssx, by0 * ssy, bx1 * ssx, by1 * ssy)
                         page.add_redact_annot(
                             rect,
                             text="[STAMP]",
@@ -203,11 +326,11 @@ def redact_pdf(
             except Exception:
                 pass
 
-        out_bytes = doc.tobytes(garbage=4, deflate=True)
+        out_bytes = doc.tobytes(garbage=2, deflate=True)
     finally:
         doc.close()
 
-    mapping = sess.build_mapping_table(filename, sha256_bytes(data)) if opts.reversible else None
+    mapping = sess.build_mapping_table(filename, doc_hash) if opts.reversible else None
     groups = sess.get_entity_groups()
     cat_counts = sess.get_category_counts()
     if stamp_count:

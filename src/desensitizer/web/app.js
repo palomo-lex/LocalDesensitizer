@@ -2,12 +2,19 @@
   const state = {
     files: [],
     entities: [],
+    uncheckedValues: new Set(),
+    filterCat: "ALL",
+    searchQuery: "",
     mappingData: null,
     mappingFile: null,
+    restoreTargetFile: null,
     preset: "general",
+    activeJobId: null,
+    cancelRequested: false,
+    elapsedTimer: null,
+    lastDownload: null,
   };
 
-  // Preset switching
   const PRESET_CATS = {
     general: ["COMPANY", "PERSON", "ID_CARD", "USCC", "BANK_ACCOUNT", "PHONE", "EMAIL", "ADDRESS"],
     ipo_prospectus: [
@@ -20,7 +27,95 @@
       "PHONE", "EMAIL", "ADDRESS",
     ],
   };
+
+  const PRESET_HINTS = {
+    general: "标准脱敏规则 · 零配置即用",
+    ipo_prospectus: "中英双语、释义简称联动、港澳/护照、监管白名单",
+    legal_instrument: "诉讼/仲裁/公证案号、角色锚点、律师执业证、司法白名单",
+  };
+
+  const PREFS_KEY = "local_desensitizer_prefs_v1";
+  const SUPPORTED_EXTS = new Set([
+    ".docx", ".xlsx", ".pptx", ".pdf", ".txt", ".md",
+    ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff",
+  ]);
+  const IMG_EXTS = new Set([".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"]);
+
+  // Elements
   const presetHint = document.getElementById("presetHint");
+  const advSummaryMeta = document.getElementById("advSummaryMeta");
+  const dropzone = document.getElementById("dropzone");
+  const dragOverlay = document.getElementById("dragOverlay");
+  const fileInput = document.getElementById("fileInput");
+  const folderInput = document.getElementById("folderInput");
+  const btnLoadSample = document.getElementById("btnLoadSample");
+  const btnPickFiles = document.getElementById("btnPickFiles");
+  const btnPickFolder = document.getElementById("btnPickFolder");
+  const btnClearFiles = document.getElementById("btnClearFiles");
+  const fileQueueWrap = document.getElementById("fileQueueWrap");
+  const fileQueueSummary = document.getElementById("fileQueueSummary");
+  const fileQueueList = document.getElementById("fileQueueList");
+  const btnAnalyze = document.getElementById("btnAnalyze");
+  const btnRedact = document.getElementById("btnRedact");
+  const redactStatus = document.getElementById("redactStatus");
+  const progressWrap = document.getElementById("progressWrap");
+  const progressBar = document.getElementById("progressBar");
+  const progressText = document.getElementById("progressText");
+  const progressElapsed = document.getElementById("progressElapsed");
+  const btnCancelJob = document.getElementById("btnCancelJob");
+  const resultBanner = document.getElementById("resultBanner");
+  const resultTitle = document.getElementById("resultTitle");
+  const resultDesc = document.getElementById("resultDesc");
+  const btnRedownload = document.getElementById("btnRedownload");
+  const entitySearch = document.getElementById("entitySearch");
+  const entityFilterPills = document.getElementById("entityFilterPills");
+  const entityCheckCount = document.getElementById("entityCheckCount");
+
+  function setStatus(el, msg, kind = "") {
+    el.textContent = msg;
+    el.className = "status-msg" + (kind ? ` ${kind}` : "");
+  }
+
+  function formatBytes(n) {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function getExt(name) {
+    const dot = name.lastIndexOf(".");
+    return dot >= 0 ? name.slice(dot).toLowerCase() : "";
+  }
+
+  function badgeClass(ext) {
+    if (ext === ".pdf") return "pdf";
+    if (ext === ".xlsx") return "xlsx";
+    if (ext === ".pptx") return "pptx";
+    if (IMG_EXTS.has(ext)) return "img";
+    if (ext === ".txt" || ext === ".md") return "txt";
+    return "";
+  }
+
+  function updateAdvSummary() {
+    const catCount = document.querySelectorAll('input[name="cat"]:checked').length;
+    const customRaw = document.getElementById("customTerms").value.trim();
+    const customCount = customRaw ? customRaw.split(/[\n,，;；]+/).map((s) => s.trim()).filter(Boolean).length : 0;
+    const parts = [`已选 ${catCount} 类`];
+    if (customCount > 0) parts.push(`自定义词 ${customCount} 个`);
+    advSummaryMeta.textContent = parts.join(" · ");
+  }
+
+  // Tabs
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
+    });
+  });
+
+  // Preset switching
   document.querySelectorAll(".preset-pill").forEach((pill) => {
     pill.addEventListener("click", () => {
       const mode = pill.dataset.preset;
@@ -33,38 +128,15 @@
       });
       const optAliases = document.getElementById("optAliases");
       const optWhitelist = document.getElementById("optWhitelist");
-      if (mode === "ipo_prospectus") {
-        optAliases.checked = true;
-        optWhitelist.checked = true;
-        presetHint.textContent = "已启用：中英双语主体/人名、释义简称联动、港澳/护照、案号、证照号、批注/脚注/文本框、监管白名单";
-      } else if (mode === "legal_instrument") {
-        optAliases.checked = true;
-        optWhitelist.checked = true;
-        presetHint.textContent = "已启用：诉讼/仲裁/公证案号、原被告/代理人/审判员/仲裁员、律师执业证、车牌号、法院/仲裁委白名单";
-      } else {
-        optAliases.checked = false;
-        optWhitelist.checked = true;
-        presetHint.textContent = "标准脱敏规则 · 零配置即用";
-      }
+      optAliases.checked = mode === "ipo_prospectus" || mode === "legal_instrument";
+      optWhitelist.checked = true;
+      presetHint.textContent = PRESET_HINTS[mode] || PRESET_HINTS.general;
+      updateAdvSummary();
+      savePrefs();
     });
   });
 
-  // Tabs
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
-    });
-  });
-
-  const PREFS_KEY = "local_desensitizer_prefs_v1";
-  const SUPPORTED_EXTS = new Set([
-    ".docx", ".xlsx", ".pptx", ".pdf", ".txt", ".md",
-    ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff",
-  ]);
-
+  // Prefs
   function savePrefs() {
     try {
       const strategyEl = document.querySelector('input[name="strategy"]:checked');
@@ -95,6 +167,7 @@
         document.querySelectorAll(".preset-pill").forEach((pill) => {
           pill.classList.toggle("active", pill.dataset.preset === p.preset);
         });
+        presetHint.textContent = PRESET_HINTS[p.preset] || PRESET_HINTS.general;
       }
       if (p.strategy) {
         const r = document.querySelector(`input[name="strategy"][value="${p.strategy}"]`);
@@ -116,100 +189,232 @@
     } catch (_) {}
   }
 
-  // Dropzone & folder selection
-  const dropzone = document.getElementById("dropzone");
-  const fileInput = document.getElementById("fileInput");
-  const folderInput = document.getElementById("folderInput");
-  const btnPickFolder = document.getElementById("btnPickFolder");
-  const selectedFile = document.getElementById("selectedFile");
-  const btnAnalyze = document.getElementById("btnAnalyze");
-  const btnRedact = document.getElementById("btnRedact");
-  const redactStatus = document.getElementById("redactStatus");
-  const progressWrap = document.getElementById("progressWrap");
-  const progressBar = document.getElementById("progressBar");
-  const progressText = document.getElementById("progressText");
-
-  function setStatus(el, msg, kind = "") {
-    el.textContent = msg;
-    el.className = "status-msg" + (kind ? ` ${kind}` : "");
+  // Batch File Queue (append, deduplicate, single remove, clear)
+  function fileKey(f) {
+    return `${f.name}::${f.size}::${f.lastModified || 0}`;
   }
 
-  function formatBytes(n) {
-    if (n < 1024) return `${n} B`;
-    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
-  }
-
-  function selectFiles(fileList) {
-    const arr = Array.from(fileList || []).filter(Boolean);
-    if (!arr.length) return;
-    state.files = arr;
-    state.entities = [];
-    const totalBytes = arr.reduce((sum, f) => sum + f.size, 0);
-    if (arr.length === 1) {
-      selectedFile.textContent = `已选择：${arr[0].name}（${formatBytes(arr[0].size)}）`;
-    } else {
-      const preview = arr.slice(0, 3).map((f) => f.name).join("、") + (arr.length > 3 ? ` 等 ${arr.length} 份` : "");
-      selectedFile.textContent = `已批量选择 ${arr.length} 份文件（共 ${formatBytes(totalBytes)}）：${preview}`;
+  function renderFileQueue() {
+    const arr = state.files;
+    if (!arr.length) {
+      fileQueueWrap.classList.add("hidden");
+      fileQueueList.innerHTML = "";
+      btnAnalyze.disabled = true;
+      btnRedact.disabled = true;
+      return;
     }
-    selectedFile.classList.remove("hidden");
+
+    const totalBytes = arr.reduce((sum, f) => sum + f.size, 0);
+    fileQueueSummary.textContent = `待处理 ${arr.length} 份文件 · 共 ${formatBytes(totalBytes)}（同批次统一编号）`;
+    fileQueueList.innerHTML = "";
+
+    arr.forEach((f, idx) => {
+      const ext = getExt(f.name);
+      const li = document.createElement("li");
+      li.className = "file-queue-item";
+
+      const badge = document.createElement("span");
+      badge.className = `file-ext-badge ${badgeClass(ext)}`.trim();
+      badge.textContent = ext ? ext.slice(1) : "FILE";
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "file-name";
+      nameEl.textContent = f.name;
+      nameEl.title = f.webkitRelativePath || f.name;
+
+      const sizeEl = document.createElement("span");
+      sizeEl.className = "file-size";
+      sizeEl.textContent = formatBytes(f.size);
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "file-remove";
+      rmBtn.textContent = "×";
+      rmBtn.title = "从列表移除";
+      rmBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.files.splice(idx, 1);
+        state.entities = [];
+        document.getElementById("previewCard").classList.add("hidden");
+        renderFileQueue();
+      });
+
+      li.append(badge, nameEl, sizeEl, rmBtn);
+      fileQueueList.appendChild(li);
+    });
+
+    fileQueueWrap.classList.remove("hidden");
     btnAnalyze.disabled = false;
     btnRedact.disabled = false;
-    document.getElementById("previewCard").classList.add("hidden");
-    setStatus(redactStatus, "");
   }
 
-  function filterSupportedFiles(fileList) {
-    return Array.from(fileList || []).filter((f) => {
-      if (!f || !f.name) return false;
-      if (f.name.startsWith("~$")) return false;
-      const dot = f.name.lastIndexOf(".");
-      const ext = dot >= 0 ? f.name.slice(dot).toLowerCase() : "";
-      return SUPPORTED_EXTS.has(ext);
-    });
+  function appendFiles(fileList) {
+    const incoming = Array.from(fileList || []).filter(Boolean);
+    if (!incoming.length) return;
+
+    const existing = new Set(state.files.map(fileKey));
+    let added = 0;
+    let skipped = 0;
+    let duped = 0;
+
+    for (const f of incoming) {
+      if (!f.name || f.name.startsWith("~$") || !SUPPORTED_EXTS.has(getExt(f.name))) {
+        skipped += 1;
+        continue;
+      }
+      const k = fileKey(f);
+      if (existing.has(k)) {
+        duped += 1;
+        continue;
+      }
+      existing.add(k);
+      state.files.push(f);
+      added += 1;
+    }
+
+    state.entities = [];
+    document.getElementById("previewCard").classList.add("hidden");
+    resultBanner.classList.add("hidden");
+    renderFileQueue();
+
+    if (added > 0) {
+      const notes = [`已添加 ${added} 份文件`];
+      if (duped > 0) notes.push(`跳过重复 ${duped} 份`);
+      if (skipped > 0) notes.push(`忽略不支持/临时文件 ${skipped} 份`);
+      setStatus(redactStatus, notes.join("，"), "ok");
+    } else if (skipped > 0 && duped === 0) {
+      setStatus(redactStatus, "未找到支持的文件格式（已跳过 ~$ 临时文件或不支持后缀）。", "err");
+    } else if (duped > 0) {
+      setStatus(redactStatus, `所选 ${duped} 份文件已在列表中。`);
+    }
   }
 
   dropzone.addEventListener("click", (e) => {
-    if (e.target.closest("#btnPickFolder")) return;
+    if (
+      e.target.closest("#fileQueueWrap") ||
+      e.target.closest("#btnPickFolder") ||
+      e.target.closest("#btnPickFiles") ||
+      e.target.closest("#btnLoadSample")
+    ) return;
+    fileInput.click();
+  });
+  btnLoadSample.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const sampleText = [
+      "股权转让协议（虚构示例）",
+      "",
+      "转让方（甲方）：星海创新科技有限公司（以下简称“星海科技”）",
+      "法定代表人：张伟",
+      "统一社会信用代码：91310115MA1K4ABCDE",
+      "注册地址：上海市浦东新区张江路888号3幢12层",
+      "联系电话：13800138000",
+      "电子邮箱：zhangwei@xinghai-demo.example",
+      "",
+      "受让方（乙方）：明德投资合伙企业（有限合伙）（以下简称“明德投资”）",
+      "执行事务合伙人：李明",
+      "身份证号：110101199001011237",
+      "收款账号：6222 0210 0111 2222 333",
+      "",
+      "第一条 标的股权",
+      "星海科技同意将其持有的云图数据股份有限公司（以下简称“云图数据”）15% 股权转让予明德投资。",
+      "若本协议履行产生争议，双方同意提交北京仲裁委员会仲裁解决（参照中国证券监督管理委员会相关监管规则）。",
+      "",
+      "第二条 签署与联系",
+      "本协议由星海科技与明德投资于2025年6月18日签署。联系人：王芳，电话：+852 2123 4567。",
+    ].join("\n");
+    const sampleFile = new File(
+      [sampleText],
+      "示例_股权转让协议（虚构样本）.txt",
+      { type: "text/plain;charset=utf-8", lastModified: Date.now() },
+    );
+    appendFiles([sampleFile]);
+    document.getElementById("optAliases").checked = true;
+    savePrefs();
+    setStatus(redactStatus, "已载入虚构示例合同（可直接点击“扫描预览”或“一键脱敏并导出 ZIP”体验）", "ok");
+  });
+  btnPickFiles.addEventListener("click", (e) => {
+    e.stopPropagation();
     fileInput.click();
   });
   btnPickFolder.addEventListener("click", (e) => {
     e.stopPropagation();
     folderInput.click();
   });
-  fileInput.addEventListener("change", () => selectFiles(fileInput.files));
-  folderInput.addEventListener("change", () => {
-    const valid = filterSupportedFiles(folderInput.files);
-    if (!valid.length) {
-      setStatus(redactStatus, "所选文件夹内未找到支持的文件格式。", "err");
-      return;
-    }
-    selectFiles(valid);
-  });
-  dropzone.addEventListener("dragover", (e) => {
-    e.preventDefault();
-    dropzone.classList.add("dragover");
-  });
-  dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
-  dropzone.addEventListener("drop", (e) => {
-    e.preventDefault();
-    dropzone.classList.remove("dragover");
-    if (e.dataTransfer.files.length) selectFiles(filterSupportedFiles(e.dataTransfer.files));
+  btnClearFiles.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.files = [];
+    state.entities = [];
+    document.getElementById("previewCard").classList.add("hidden");
+    resultBanner.classList.add("hidden");
+    setStatus(redactStatus, "");
+    renderFileQueue();
   });
 
-  // Save prefs on any option change
-  document.querySelectorAll('input[name="cat"], input[name="strategy"], #optAliases, #optWhitelist, #optStripMeta, #optReversible, #optReport, #optOcr, #optRedStamps').forEach((el) => {
-    el.addEventListener("change", savePrefs);
+  fileInput.addEventListener("change", () => {
+    appendFiles(fileInput.files);
+    fileInput.value = "";
   });
-  document.getElementById("customTerms").addEventListener("input", savePrefs);
-  document.querySelectorAll(".preset-pill").forEach((pill) => {
-    pill.addEventListener("click", () => setTimeout(savePrefs, 0));
+  folderInput.addEventListener("change", () => {
+    appendFiles(folderInput.files);
+    folderInput.value = "";
+  });
+
+  // Window-level drag-and-drop protection & overlay
+  let dragDepth = 0;
+  function hasFiles(e) {
+    return e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files");
+  }
+  window.addEventListener("dragenter", (e) => {
+    if (!hasFiles(e)) return;
+    if (document.getElementById("tab-restore").classList.contains("active")) return;
+    e.preventDefault();
+    dragDepth += 1;
+    dragOverlay.classList.remove("hidden");
+    dropzone.classList.add("dragover");
+  });
+  window.addEventListener("dragover", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+  });
+  window.addEventListener("dragleave", (e) => {
+    if (!hasFiles(e)) return;
+    if (document.getElementById("tab-restore").classList.contains("active")) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      dragOverlay.classList.add("hidden");
+      dropzone.classList.remove("dragover");
+    }
+  });
+  window.addEventListener("drop", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    dragOverlay.classList.add("hidden");
+    dropzone.classList.remove("dragover");
+    if (document.getElementById("tab-restore").classList.contains("active")) return;
+    if (e.dataTransfer.files && e.dataTransfer.files.length) {
+      appendFiles(e.dataTransfer.files);
+    }
+  });
+
+  // Option listeners & prefs
+  document.querySelectorAll('input[name="cat"], input[name="strategy"], #optAliases, #optWhitelist, #optStripMeta, #optReversible, #optReport, #optOcr, #optRedStamps').forEach((el) => {
+    el.addEventListener("change", () => {
+      updateAdvSummary();
+      savePrefs();
+    });
+  });
+  document.getElementById("customTerms").addEventListener("input", () => {
+    updateAdvSummary();
+    savePrefs();
   });
   document.getElementById("btnResetPrefs").addEventListener("click", () => {
     try { localStorage.removeItem(PREFS_KEY); } catch (_) {}
     location.reload();
   });
+
   loadPrefs();
+  updateAdvSummary();
 
   function collectOptions(includeExcluded = false) {
     const categories = Array.from(document.querySelectorAll('input[name="cat"]:checked')).map((el) => el.value);
@@ -223,9 +428,9 @@
 
     const excludedValues = [];
     if (includeExcluded && state.entities.length) {
-      document.querySelectorAll(".entity-check").forEach((cb) => {
-        if (!cb.checked) excludedValues.push(cb.dataset.value);
-      });
+      for (const v of state.uncheckedValues) {
+        excludedValues.push(v);
+      }
     }
 
     const autoAliases = document.getElementById("optAliases").checked;
@@ -273,59 +478,220 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  // Analyze (single or batch)
+  // Elapsed timer & cooperative cancel helpers
+  function startJobUi(initialPct, initialText) {
+    state.cancelRequested = false;
+    progressWrap.classList.remove("hidden");
+    progressBar.className = "progress-bar";
+    progressBar.style.width = `${initialPct}%`;
+    progressText.textContent = `${initialPct}% · ${initialText}`;
+    progressElapsed.textContent = "0s";
+    btnCancelJob.disabled = false;
+    btnCancelJob.classList.remove("hidden");
+    const t0 = performance.now();
+    if (state.elapsedTimer) clearInterval(state.elapsedTimer);
+    state.elapsedTimer = setInterval(() => {
+      const sec = Math.floor((performance.now() - t0) / 1000);
+      progressElapsed.textContent = `${sec}s`;
+    }, 500);
+  }
+
+  function stopJobUi(outcome) {
+    if (state.elapsedTimer) {
+      clearInterval(state.elapsedTimer);
+      state.elapsedTimer = null;
+    }
+    state.activeJobId = null;
+    btnCancelJob.classList.add("hidden");
+    btnCancelJob.disabled = true;
+    btnAnalyze.disabled = !state.files.length;
+    btnRedact.disabled = !state.files.length;
+    if (outcome === "done") {
+      setTimeout(() => {
+        if (!state.activeJobId && progressBar.className === "progress-bar") {
+          progressWrap.classList.add("hidden");
+        }
+      }, 1500);
+    } else if (outcome === "cancelled") {
+      progressBar.className = "progress-bar cancelled";
+    } else if (outcome === "error") {
+      progressBar.className = "progress-bar error";
+    }
+  }
+
+  btnCancelJob.addEventListener("click", async () => {
+    if (!state.activeJobId || state.cancelRequested) return;
+    state.cancelRequested = true;
+    btnCancelJob.disabled = true;
+    progressText.textContent = "正在取消…";
+    try {
+      await fetch(`/api/jobs/${state.activeJobId}/cancel`, { method: "POST" });
+    } catch (_) {}
+  });
+
+  btnRedownload.addEventListener("click", () => {
+    if (!state.lastDownload) return;
+    triggerDownload(state.lastDownload.blob, state.lastDownload.filename);
+  });
+
+  function getFilteredEntities() {
+    const q = state.searchQuery.trim().toLowerCase();
+    return state.entities.filter((ent) => {
+      if (state.filterCat !== "ALL" && ent.category_label !== state.filterCat) return false;
+      if (q) {
+        const hay = `${ent.value} ${ent.placeholder} ${ent.category_label}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderFilterPills() {
+    const counts = new Map();
+    for (const ent of state.entities) {
+      counts.set(ent.category_label, (counts.get(ent.category_label) || 0) + 1);
+    }
+    entityFilterPills.innerHTML = "";
+    const items = [["ALL", `全部 (${state.entities.length})`]];
+    for (const [label, cnt] of counts.entries()) {
+      items.push([label, `${label} (${cnt})`]);
+    }
+    for (const [key, text] of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "filter-pill" + (state.filterCat === key ? " active" : "");
+      btn.textContent = text;
+      btn.addEventListener("click", () => {
+        state.filterCat = key;
+        renderFilterPills();
+        renderEntityTable();
+      });
+      entityFilterPills.appendChild(btn);
+    }
+  }
+
+  function updateEntityCheckCount(visibleLen) {
+    const total = state.entities.length;
+    const checked = total - state.uncheckedValues.size;
+    if (!total) {
+      entityCheckCount.textContent = "";
+      return;
+    }
+    entityCheckCount.textContent = visibleLen !== total
+      ? `已选 ${checked}/${total}（筛选显示 ${visibleLen}）`
+      : `已选 ${checked}/${total}`;
+  }
+
+  function renderEntityTable() {
+    const tbody = document.getElementById("entityTableBody");
+    const rows = getFilteredEntities();
+    tbody.innerHTML = "";
+    updateEntityCheckCount(rows.length);
+
+    if (!state.entities.length) {
+      tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#94a3b8;">未识别到敏感信息</td></tr>';
+      return;
+    }
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#94a3b8;">当前筛选条件下无匹配项</td></tr>';
+      return;
+    }
+
+    for (const ent of rows) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td><input type="checkbox" class="entity-check"></td>
+        <td></td>
+        <td></td>
+        <td><span class="ph-chip"></span></td>
+        <td></td>
+      `;
+      const cb = tr.querySelector(".entity-check");
+      cb.checked = !state.uncheckedValues.has(ent.value);
+      cb.addEventListener("change", () => {
+        if (cb.checked) state.uncheckedValues.delete(ent.value);
+        else state.uncheckedValues.add(ent.value);
+        updateEntityCheckCount(rows.length);
+      });
+      tr.children[1].textContent = ent.category_label;
+      tr.children[2].textContent = ent.value;
+      tr.querySelector(".ph-chip").textContent = ent.placeholder;
+      tr.children[4].textContent = `${ent.count} 次`;
+      tbody.appendChild(tr);
+    }
+  }
+
+  entitySearch.addEventListener("input", () => {
+    state.searchQuery = entitySearch.value;
+    renderEntityTable();
+  });
+
+  // Analyze (single or batch) via real background progress job
   btnAnalyze.addEventListener("click", async () => {
     if (!state.files.length) return;
     const isBatch = state.files.length > 1;
     btnAnalyze.disabled = true;
     btnRedact.disabled = true;
+    resultBanner.classList.add("hidden");
+    startJobUi(5, "正在创建扫描任务…");
     setStatus(redactStatus, isBatch ? `正在本地批量扫描 ${state.files.length} 份文件…` : "正在本地扫描识别敏感信息…");
 
+    let outcome = "error";
     try {
       const fd = new FormData();
-      if (isBatch) {
-        state.files.forEach((f) => fd.append("files", f));
-      } else {
-        fd.append("file", state.files[0]);
-      }
+      state.files.forEach((f) => fd.append("files", f));
       fd.append("options", JSON.stringify(collectOptions(false)));
 
-      const resp = await fetch(isBatch ? "/api/analyze/batch" : "/api/analyze", { method: "POST", body: fd });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-        throw new Error(err.detail || "扫描失败");
+      const createResp = await fetch("/api/jobs/analyze", { method: "POST", body: fd });
+      if (!createResp.ok) {
+        const err = await createResp.json().catch(() => ({ detail: createResp.statusText }));
+        throw new Error(err.detail || "创建扫描任务失败");
       }
-      const data = await resp.json();
-      state.entities = data.entities || [];
+      const { job_id } = await createResp.json();
+      state.activeJobId = job_id;
 
+      let job = null;
+      while (true) {
+        await new Promise((r) => setTimeout(r, 200));
+        const stResp = await fetch(`/api/jobs/${job_id}`);
+        if (!stResp.ok) throw new Error("无法获取扫描进度");
+        job = await stResp.json();
+        progressBar.style.width = `${job.progress}%`;
+        progressText.textContent = `${job.progress}% · ${job.stage || ""}`;
+        if (job.status === "done") break;
+        if (job.status === "cancelled") {
+          outcome = "cancelled";
+          setStatus(redactStatus, "扫描已取消。");
+          progressText.textContent = "已取消扫描";
+          return;
+        }
+        if (job.status === "error") throw new Error(job.error || "扫描失败");
+      }
+
+      const resResp = await fetch(`/api/jobs/${job_id}/result`);
+      if (!resResp.ok) {
+        const err = await resResp.json().catch(() => ({ detail: resResp.statusText }));
+        throw new Error(err.detail || "获取扫描结果失败");
+      }
+      const data = await resResp.json();
+      state.entities = data.entities || [];
+      state.uncheckedValues = new Set();
+      state.filterCat = "ALL";
+      state.searchQuery = "";
+      entitySearch.value = "";
+
+      const skipped = (job && Array.isArray(job.skipped_files)) ? job.skipped_files : [];
       const prefix = isBatch ? `已统一编号 ${data.file_count} 份文件，` : "";
+      const skipNote = skipped.length
+        ? `（跳过异常文件 ${skipped.length} 份：${skipped.map((s) => `${s.filename}`).join("、")}）`
+        : "";
       const summary = `${prefix}共命中 ${data.total_hits} 处敏感信息（去重 ${data.unique_count} 项）` +
         (data.ocr_pages ? `，其中 OCR 识别 ${data.ocr_pages} 页` : "") +
-        "。可取消勾选误判项后点击“一键脱敏并导出 ZIP”。";
+        `${skipNote}。可筛选或取消勾选误判项后点击“一键脱敏并导出 ZIP”。`;
       document.getElementById("previewSummary").textContent = summary;
 
-      const tbody = document.getElementById("entityTableBody");
-      tbody.innerHTML = "";
-      if (!state.entities.length) {
-        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#94a3b8;">未识别到敏感信息</td></tr>';
-      } else {
-        for (const ent of state.entities) {
-          const tr = document.createElement("tr");
-          tr.innerHTML = `
-            <td><input type="checkbox" class="entity-check" data-value="" checked></td>
-            <td></td>
-            <td></td>
-            <td><span class="ph-chip"></span></td>
-            <td></td>
-          `;
-          tr.querySelector(".entity-check").dataset.value = ent.value;
-          tr.children[1].textContent = ent.category_label;
-          tr.children[2].textContent = ent.value;
-          tr.querySelector(".ph-chip").textContent = ent.placeholder;
-          tr.children[4].textContent = `${ent.count} 次`;
-          tbody.appendChild(tr);
-        }
-      }
+      renderFilterPills();
+      renderEntityTable();
 
       const snippetWrap = document.getElementById("snippetWrap");
       if (data.preview_snippet) {
@@ -336,36 +702,49 @@
       }
 
       document.getElementById("previewCard").classList.remove("hidden");
-      setStatus(redactStatus, `扫描完成：${data.total_hits} 处命中`, "ok");
+      outcome = "done";
+      setStatus(
+        redactStatus,
+        skipped.length ? `扫描完成：${data.total_hits} 处命中（跳过 ${skipped.length} 份异常文件）` : `扫描完成：${data.total_hits} 处命中`,
+        "ok",
+      );
     } catch (err) {
       setStatus(redactStatus, `扫描出错：${err.message}`, "err");
+      progressText.textContent = "扫描失败";
     } finally {
-      btnAnalyze.disabled = false;
-      btnRedact.disabled = false;
+      stopJobUi(outcome);
     }
   });
 
   document.getElementById("btnCheckAll").addEventListener("click", () => {
-    document.querySelectorAll(".entity-check").forEach((cb) => { cb.checked = true; });
+    for (const ent of getFilteredEntities()) {
+      state.uncheckedValues.delete(ent.value);
+    }
+    renderEntityTable();
   });
   document.getElementById("btnUncheckAll").addEventListener("click", () => {
-    document.querySelectorAll(".entity-check").forEach((cb) => { cb.checked = false; });
+    for (const ent of getFilteredEntities()) {
+      state.uncheckedValues.add(ent.value);
+    }
+    renderEntityTable();
   });
 
-  // Redact & Export ZIP via background progress job
+  // Redact & Export ZIP
   btnRedact.addEventListener("click", async () => {
     if (!state.files.length) return;
     btnAnalyze.disabled = true;
     btnRedact.disabled = true;
-    progressWrap.classList.remove("hidden");
-    progressBar.style.width = "4%";
-    progressText.textContent = "4% · 正在上传到本地引擎…";
+    resultBanner.classList.add("hidden");
+    btnRedownload.classList.add("hidden");
+    startJobUi(4, "正在准备本地任务…");
     setStatus(redactStatus, `正在处理 ${state.files.length} 份文件…`);
 
+    let outcome = "error";
     try {
       const fd = new FormData();
       state.files.forEach((f) => fd.append("files", f));
-      fd.append("options", JSON.stringify(collectOptions(true)));
+      const opts = collectOptions(true);
+      fd.append("options", JSON.stringify(opts));
 
       const createResp = await fetch("/api/jobs/redact", { method: "POST", body: fd });
       if (!createResp.ok) {
@@ -373,6 +752,7 @@
         throw new Error(err.detail || "创建任务失败");
       }
       const { job_id } = await createResp.json();
+      state.activeJobId = job_id;
 
       let job = null;
       while (true) {
@@ -383,6 +763,12 @@
         progressBar.style.width = `${job.progress}%`;
         progressText.textContent = `${job.progress}% · ${job.stage || ""}`;
         if (job.status === "done") break;
+        if (job.status === "cancelled") {
+          outcome = "cancelled";
+          setStatus(redactStatus, "脱敏任务已取消，未导出文件。");
+          progressText.textContent = "已取消任务";
+          return;
+        }
         if (job.status === "error") throw new Error(job.error || "脱敏处理失败");
       }
 
@@ -393,15 +779,34 @@
       const hits = dlResp.headers.get("X-Total-Hits") || String(job.total_hits || 0);
       const scanOk = dlResp.headers.get("X-Leak-Scan-Passed") !== "false";
       const outName = parseFilenameFromHeader(cd, "脱敏交付包.zip");
+      state.lastDownload = { blob, filename: outName };
       triggerDownload(blob, outName);
-      setStatus(redactStatus, `导出成功：${outName}（共脱敏 ${hits} 处 · 二次复扫${scanOk ? "通过" : "提示需复核"}）`, "ok");
+
+      const skipped = (job && Array.isArray(job.skipped_files)) ? job.skipped_files : [];
+      const okCount = job ? (job.completed_files || state.files.length) : state.files.length;
+      const extras = ["脱敏文件"];
+      if (opts.generate_report) extras.push("合规脱敏报告（不含明文）");
+      if (opts.reversible) extras.push("mapping.json（用于后续还原）");
+
+      const hasWarn = !scanOk || skipped.length > 0;
+      resultBanner.className = "result-banner" + (hasWarn ? " warn" : "");
+      resultBanner.querySelector(".result-icon").textContent = hasWarn ? "⚠️" : "✅";
+      resultTitle.textContent = `已导出：${outName}（成功 ${okCount} 份` +
+        (skipped.length ? ` / 跳过 ${skipped.length} 份` : "") +
+        ` · 共替换 ${hits} 处 · 二次复扫${scanOk ? "通过" : "建议人工复核"}）`;
+      let desc = `交付包内含：${extras.join("、")}。原始文件未被修改。`;
+      if (skipped.length) {
+        desc += ` 已跳过：${skipped.map((s) => `${s.filename}（${s.reason}）`).join("；")}`;
+      }
+      resultDesc.textContent = desc;
+      btnRedownload.classList.remove("hidden");
+      outcome = "done";
+      setStatus(redactStatus, "");
     } catch (err) {
       setStatus(redactStatus, `脱敏出错：${err.message}`, "err");
       progressText.textContent = "处理失败";
     } finally {
-      btnAnalyze.disabled = false;
-      btnRedact.disabled = false;
-      setTimeout(() => progressWrap.classList.add("hidden"), 2500);
+      stopJobUi(outcome);
     }
   });
 
@@ -416,14 +821,17 @@
         optRev.disabled = false;
         optRev.checked = true;
       }
+      savePrefs();
     });
   });
 
-  // Restore Tab
+  // Restore Tab (unified drag-and-drop boxes)
+  const mappingDrop = document.getElementById("mappingDrop");
+  const mappingDropText = document.getElementById("mappingDropText");
   const mappingInput = document.getElementById("mappingInput");
   const mappingStatus = document.getElementById("mappingStatus");
-  mappingInput.addEventListener("change", async () => {
-    const f = mappingInput.files[0];
+
+  async function loadMappingFile(f) {
     if (!f) return;
     try {
       const text = await f.text();
@@ -431,14 +839,56 @@
       if (!Array.isArray(parsed.entries)) throw new Error("缺少 entries 字段");
       state.mappingData = parsed;
       state.mappingFile = f;
+      mappingDropText.textContent = `${f.name}（${formatBytes(f.size)}）`;
       mappingStatus.textContent = `已载入 ${parsed.entries.length} 条映射（来源：${parsed.source_filename || f.name}）`;
       mappingStatus.style.color = "#047857";
     } catch (err) {
       state.mappingData = null;
       state.mappingFile = null;
+      mappingDropText.textContent = "拖拽 mapping.json 到这里，或点击选择";
       mappingStatus.textContent = `映射表无效：${err.message}`;
       mappingStatus.style.color = "#b91c1c";
     }
+  }
+
+  mappingDrop.addEventListener("click", () => mappingInput.click());
+  mappingDrop.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); mappingDrop.classList.add("dragover"); });
+  mappingDrop.addEventListener("dragleave", () => mappingDrop.classList.remove("dragover"));
+  mappingDrop.addEventListener("drop", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    mappingDrop.classList.remove("dragover");
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) loadMappingFile(f);
+  });
+  mappingInput.addEventListener("change", () => {
+    loadMappingFile(mappingInput.files[0]);
+    mappingInput.value = "";
+  });
+
+  const restoreFileDrop = document.getElementById("restoreFileDrop");
+  const restoreFileText = document.getElementById("restoreFileText");
+  const restoreFileInput = document.getElementById("restoreFileInput");
+
+  function setRestoreTargetFile(f) {
+    if (!f) return;
+    state.restoreTargetFile = f;
+    restoreFileText.textContent = `${f.name}（${formatBytes(f.size)}）`;
+  }
+
+  restoreFileDrop.addEventListener("click", () => restoreFileInput.click());
+  restoreFileDrop.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); restoreFileDrop.classList.add("dragover"); });
+  restoreFileDrop.addEventListener("dragleave", () => restoreFileDrop.classList.remove("dragover"));
+  restoreFileDrop.addEventListener("drop", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    restoreFileDrop.classList.remove("dragover");
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) setRestoreTargetFile(f);
+  });
+  restoreFileInput.addEventListener("change", () => {
+    setRestoreTargetFile(restoreFileInput.files[0]);
+    restoreFileInput.value = "";
   });
 
   document.getElementById("btnRestoreText").addEventListener("click", async () => {
@@ -484,7 +934,7 @@
 
   document.getElementById("btnRestoreFile").addEventListener("click", async () => {
     const status = document.getElementById("restoreFileStatus");
-    const file = document.getElementById("restoreFileInput").files[0];
+    const file = state.restoreTargetFile || restoreFileInput.files[0];
     if (!state.mappingFile) {
       setStatus(status, "请先载入 mapping.json", "err");
       return;

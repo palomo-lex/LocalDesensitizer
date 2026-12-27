@@ -1,4 +1,4 @@
-# LocalDesensitizer（本地合规脱敏工具）
+# 本地合规脱敏（LocalDesensitizer）
 
 [![Offline](https://img.shields.io/badge/Offline-100%25%20Local-10b981.svg)](#安全与合规声明)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776ab.svg)](#快速开始)
@@ -72,6 +72,9 @@ flowchart LR
 
 ## 快速开始
 
+### Windows 桌面版直接下载（免安装，推荐）
+前往 [Releases 页面](https://github.com/palomo-lex/LocalDesensitizer/releases/latest) 下载 `LocalDesensitizer-Windows-x64.zip`，解压后双击 `本地合规脱敏\本地合规脱敏.exe` 即可使用（内置独立桌面窗口与离线 OCR，无需安装 Python 或任何环境）。
+
 ### 源码运行（需要 Python 3.12+ 与 [uv](https://docs.astral.sh/uv/)）
 ```powershell
 git clone https://github.com/palomo-lex/LocalDesensitizer.git
@@ -98,7 +101,7 @@ uv run python scripts/massive_scale_test.py    # 超大规模压测
 uv run python scripts/build_exe.py
 ```
 产出物：
-- `dist/LocalDesensitizer/LocalDesensitizer.exe`（免安装独立运行目录，附带 `创建桌面快捷方式.bat`）
+- `dist/本地合规脱敏/本地合规脱敏.exe`（免安装独立运行目录，附带 `创建桌面快捷方式.bat`）
 - `dist/LocalDesensitizer-Windows-x64.zip`（便携压缩包）
 - 安装向导脚本：`scripts/installer.iss`（安装 [Inno Setup 6](https://jrsoftware.org/isdl.php) 后执行 `iscc scripts\installer.iss` 即可生成标准 Setup 安装包）
 
@@ -110,4 +113,4 @@ uv run python scripts/build_exe.py
 - 面向**极度模糊扫描件、低对比度复印件或复杂非标简称**，建议先使用「扫描预览」抽检确认后再一键导出。
 
 ## License
-[MIT License](LICENSE) · 推广与发布文案见 [docs/PROMOTION.md](docs/PROMOTION.md)。
+[MIT License](LICENSE)

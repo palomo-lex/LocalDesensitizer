@@ -8,12 +8,24 @@ import socket
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 import webbrowser
+from pathlib import Path
 
 import uvicorn
 
 from desensitizer.api import app
+
+
+def _log_startup_error(msg: str) -> None:
+    try:
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "LocalDesensitizer"
+        base.mkdir(parents=True, exist_ok=True)
+        with (base / "startup.log").open("a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
 
 
 def _ensure_stdio() -> None:
@@ -74,7 +86,7 @@ def main() -> None:
     if args.web:
         if not wait_for_server(url):
             raise RuntimeError(f"本地服务启动失败：{url}")
-        print(f"本地合规脱敏工具已启动：{url}（按 Ctrl+C 退出）")
+        print(f"本地合规脱敏已启动：{url}（按 Ctrl+C 退出）")
         webbrowser.open(url)
         try:
             while True:
@@ -90,14 +102,15 @@ def main() -> None:
         if not wait_for_server(url):
             raise RuntimeError(f"本地服务启动失败：{url}")
         webview.create_window(
-            "本地合规脱敏工具",
+            "本地合规脱敏",
             url,
-            width=1140,
-            height=780,
-            min_size=(880, 620),
+            width=1180,
+            height=700,
+            min_size=(900, 560),
         )
-        webview.start()
+        webview.start(gui="edgechromium")
     except Exception:
+        _log_startup_error(f"pywebview failed, falling back to browser:\n{traceback.format_exc()}")
         if not wait_for_server(url):
             raise RuntimeError(f"本地服务启动失败：{url}")
         print(f"桌面窗口初始化失败，回退至浏览器打开：{url}")

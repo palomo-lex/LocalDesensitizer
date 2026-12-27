@@ -56,6 +56,8 @@ def detect_red_stamp_bboxes(img_bytes: bytes) -> List[Tuple[int, int, int, int]]
     mask1 = cv2.inRange(hsv, np.array([0, 70, 60]), np.array([10, 255, 255]))
     mask2 = cv2.inRange(hsv, np.array([165, 70, 60]), np.array([180, 255, 255]))
     mask = cv2.bitwise_or(mask1, mask2)
+    if int(cv2.countNonZero(mask)) < 400:
+        return []
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
     closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)

@@ -23,7 +23,7 @@ def test_health_and_frontend():
 
     root = client.get("/")
     assert root.status_code == 200
-    assert "本地合规脱敏工具" in root.text
+    assert "本地合规脱敏" in root.text
 
 
 def test_analyze_redact_and_restore_flow(sample_docx_bytes: bytes, sample_txt_bytes: bytes):
