@@ -459,6 +459,14 @@ def _run_redact_job(job_id: str, file_items: List[tuple[str, bytes]], opts: Reda
             )
             return
 
+        doc_payloads = [data for fname, data in file_items if Path(fname).suffix.lower() == ".doc"]
+        if len(doc_payloads) >= 2:
+            from desensitizer.parsers.doc_conv import convert_docs_batch
+
+            _update_job(job_id, progress=4, stage=f"正在批量转换 {len(doc_payloads)} 份老版 .doc（单次会话加速）…")
+            convert_docs_batch(doc_payloads)
+            _check_cancelled(job_id)
+
         session = RedactionSession(strategy=opts.strategy)
         used_names: set[str] = set()
         batch_records: List[Dict[str, object]] = []
@@ -609,6 +617,14 @@ def _run_analyze_job(job_id: str, file_items: List[tuple[str, bytes]], opts: Red
                 result=payload,
             )
             return
+
+        doc_payloads = [data for fname, data in file_items if Path(fname).suffix.lower() == ".doc"]
+        if len(doc_payloads) >= 2:
+            from desensitizer.parsers.doc_conv import convert_docs_batch
+
+            _update_job(job_id, progress=4, stage=f"正在批量转换 {len(doc_payloads)} 份老版 .doc（单次会话加速）…")
+            convert_docs_batch(doc_payloads)
+            _check_cancelled(job_id)
 
         session = RedactionSession(strategy=opts.strategy)
         summaries: List[BatchFileSummary] = []

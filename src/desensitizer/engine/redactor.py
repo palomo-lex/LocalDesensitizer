@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Dict, List, Tuple
@@ -77,12 +78,27 @@ def _index_to_letter(idx: int) -> str:
     return "".join(reversed(result))
 
 
+def _canonical_dedup_key(category: EntityCategory, value: str) -> str:
+    """Normalize equivalent surface forms so identical phones/emails share one placeholder."""
+    v = value.strip()
+    if category == EntityCategory.EMAIL:
+        return f"EMAIL::{v.lower()}"
+    if category == EntityCategory.PHONE:
+        digits = re.sub(r"\D", "", v)
+        if digits.startswith("86") and len(digits) == 13:
+            digits = digits[2:]
+        if len(digits) >= 7:
+            return f"PHONE::{digits}"
+    return f"{category.value}::{v}"
+
+
 class RedactionSession:
     """Maintains consistent value -> placeholder/mask mappings across a document or batch."""
 
     def __init__(self, strategy: RedactionStrategy = RedactionStrategy.PLACEHOLDER) -> None:
         self.strategy = strategy
         self._value_to_entry: Dict[str, MappingEntry] = {}
+        self._canon_to_ph: Dict[str, Tuple[str, str]] = {}
         self._category_counters: Counter[EntityCategory] = Counter()
         self.total_hits: int = 0
 
@@ -94,9 +110,13 @@ class RedactionSession:
                 self.total_hits += 1
             return entry
 
-        if self.strategy == RedactionStrategy.DELIVERY_MASK:
+        canon_key = _canonical_dedup_key(category, value)
+        if canon_key in self._canon_to_ph:
+            placeholder, ascii_placeholder = self._canon_to_ph[canon_key]
+        elif self.strategy == RedactionStrategy.DELIVERY_MASK:
             placeholder = format_delivery_mask(category, value)
             ascii_placeholder = "***"
+            self._canon_to_ph[canon_key] = (placeholder, ascii_placeholder)
         else:
             self._category_counters[category] += 1
             idx = self._category_counters[category]
@@ -110,6 +130,7 @@ class RedactionSession:
             else:
                 placeholder = f"[{cn_prefix}{idx}]"
                 ascii_placeholder = f"[{ascii_prefix}-{idx}]"
+            self._canon_to_ph[canon_key] = (placeholder, ascii_placeholder)
 
         entry = MappingEntry(
             placeholder=placeholder,

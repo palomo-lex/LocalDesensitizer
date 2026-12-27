@@ -1,4 +1,6 @@
-"""Excel (.xlsx) processor that preserves formulas, numbers, and cell styles."""
+"""Excel (.xlsx) processor preserving formulas, numbers, and cell styles,
+with cached 1-pass detection + cross-sheet canonical reconciliation.
+"""
 
 from __future__ import annotations
 
@@ -9,11 +11,15 @@ from typing import Dict, List, Optional
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
-from desensitizer.engine.detector import detect_entities
+from desensitizer.engine.detector import (
+    apply_reconciliation_to_entities,
+    detect_entities,
+    reconcile_known_entities,
+)
 from desensitizer.engine.presets import effective_options, extract_defined_aliases
 from desensitizer.engine.redactor import RedactionSession, restore_text
 from desensitizer.engine.report import sha256_bytes
-from desensitizer.models import MappingTable, RedactionOptions
+from desensitizer.models import DetectedEntity, MappingTable, RedactionOptions
 from desensitizer.parsers.base import AnalyzeResult, ProcessedResult, make_redacted_filename
 
 
@@ -48,6 +54,44 @@ def _strip_xlsx_metadata(wb) -> None:
                 pass
 
 
+def _scan_workbook_once(wb, opts: RedactionOptions, aliases: Dict[str, str]):
+    cache: Dict[tuple[str, str], List[DetectedEntity]] = {}
+    items: List[tuple[object, object, str, str, List[DetectedEntity]]] = []
+    comment_items: List[tuple[object, str, List[DetectedEntity]]] = []
+    for ws in wb.worksheets:
+        col_headers: Dict[int, str] = {}
+        for row_idx, row in enumerate(ws.iter_rows(), start=1):
+            prev_text = ""
+            for cell in row:
+                # Track first non-empty string header per column (rows 1..3)
+                if row_idx <= 3 and _is_redactable_cell(cell.value) and cell.column not in col_headers:
+                    hdr = str(cell.value).strip()
+                    if len(hdr) <= 20:
+                        col_headers[cell.column] = hdr
+                if _is_redactable_cell(cell.value):
+                    text: str = cell.value  # type: ignore[assignment]
+                    hint = f"{col_headers.get(cell.column, '')} {prev_text}".strip()
+                    key = (text, hint)
+                    ents = cache.get(key)
+                    if ents is None:
+                        ents = detect_entities(text, opts, context_hint=hint, extra_aliases=aliases)
+                        cache[key] = ents
+                    items.append((ws, cell, text, hint, ents))
+                    prev_text = text.strip()
+                # Also scan Excel cell comments (previously 100% blind!)
+                if cell.comment is not None and isinstance(cell.comment.text, str) and cell.comment.text.strip():
+                    ctext = cell.comment.text
+                    ckey = (ctext, "")
+                    cents = cache.get(ckey)
+                    if cents is None:
+                        cents = detect_entities(ctext, opts, extra_aliases=aliases)
+                        cache[ckey] = cents
+                    comment_items.append((cell, ctext, cents))
+    all_raw = [ents for _, _, _, _, ents in items] + [cents for _, _, cents in comment_items]
+    known, trim_map = reconcile_known_entities(all_raw)
+    return items, comment_items, known, trim_map
+
+
 def analyze_xlsx(
     data: bytes,
     options: RedactionOptions,
@@ -59,20 +103,21 @@ def analyze_xlsx(
     aliases: Dict[str, str] = dict(shared_aliases or {})
     if opts.auto_extract_aliases:
         aliases.update(_extract_xlsx_aliases(wb))
+    items, comment_items, known, trim_map = _scan_workbook_once(wb, opts, aliases)
     sess = session or RedactionSession(strategy=opts.strategy)
     hits_before = sess.total_hits
     snippets: List[str] = []
 
-    for ws in wb.worksheets:
-        for row in ws.iter_rows():
-            for cell in row:
-                if not _is_redactable_cell(cell.value):
-                    continue
-                text = cell.value  # type: ignore[assignment]
-                entities = detect_entities(text, opts, extra_aliases=aliases)
-                redacted = sess.redact_text(text, entities)
-                if entities and len("\n".join(snippets)) < 1200:
-                    snippets.append(f"[{ws.title}!{cell.coordinate}] {redacted}")
+    for ws, cell, text, _, raw_ents in items:
+        entities = apply_reconciliation_to_entities(text, raw_ents, opts, known, trim_map)
+        redacted = sess.redact_text(text, entities)
+        if entities and len("\n".join(snippets)) < 1200:
+            snippets.append(f"[{ws.title}!{cell.coordinate}] {redacted}")
+    for cell, ctext, cents in comment_items:
+        entities = apply_reconciliation_to_entities(ctext, cents, opts, known, trim_map)
+        redacted = sess.redact_text(ctext, entities)
+        if entities and len("\n".join(snippets)) < 1200:
+            snippets.append(f"[批注!{cell.coordinate}] {redacted}")
 
     groups = sess.get_entity_groups()
     return AnalyzeResult(
@@ -98,18 +143,20 @@ def redact_xlsx(
     aliases: Dict[str, str] = dict(shared_aliases or {})
     if opts.auto_extract_aliases:
         aliases.update(_extract_xlsx_aliases(wb))
+    items, comment_items, known, trim_map = _scan_workbook_once(wb, opts, aliases)
     sess = session or RedactionSession(strategy=opts.strategy)
     hits_before = sess.total_hits
 
-    for ws in wb.worksheets:
-        for row in ws.iter_rows():
-            for cell in row:
-                if not _is_redactable_cell(cell.value):
-                    continue
-                text = cell.value  # type: ignore[assignment]
-                entities = detect_entities(text, opts, extra_aliases=aliases)
-                if entities:
-                    cell.value = sess.redact_text(text, entities)
+    for _, cell, text, _, raw_ents in items:
+        entities = apply_reconciliation_to_entities(text, raw_ents, opts, known, trim_map)
+        if entities:
+            cell.value = sess.redact_text(text, entities)
+    for cell, ctext, cents in comment_items:
+        entities = apply_reconciliation_to_entities(ctext, cents, opts, known, trim_map)
+        if entities:
+            cell.comment.text = sess.redact_text(ctext, entities)
+        if opts.strip_metadata and cell.comment.author:
+            cell.comment.author = ""
 
     if opts.strip_metadata:
         _strip_xlsx_metadata(wb)

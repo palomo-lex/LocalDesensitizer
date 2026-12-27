@@ -36,9 +36,16 @@
 
   const PREFS_KEY = "local_desensitizer_prefs_v1";
   const SUPPORTED_EXTS = new Set([
-    ".docx", ".xlsx", ".pptx", ".pdf", ".txt", ".md",
+    ".doc", ".docx", ".xlsx", ".pptx", ".pdf", ".txt", ".md",
     ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff",
   ]);
+  const LEGACY_OFFICE_TIPS = {
+    ".xls": ".xlsx",
+    ".ppt": ".pptx",
+    ".wps": ".docx",
+    ".et": ".xlsx",
+    ".dps": ".pptx",
+  };
   const IMG_EXTS = new Set([".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"]);
 
   // Elements
@@ -52,6 +59,7 @@
   const btnPickFiles = document.getElementById("btnPickFiles");
   const btnPickFolder = document.getElementById("btnPickFolder");
   const btnClearFiles = document.getElementById("btnClearFiles");
+  const dropNotice = document.getElementById("dropNotice");
   const fileQueueWrap = document.getElementById("fileQueueWrap");
   const fileQueueSummary = document.getElementById("fileQueueSummary");
   const fileQueueList = document.getElementById("fileQueueList");
@@ -248,6 +256,27 @@
     btnRedact.disabled = false;
   }
 
+  function setDropNotice(msg, kind = "") {
+    if (!dropNotice) return;
+    if (!msg) {
+      dropNotice.textContent = "";
+      dropNotice.className = "drop-notice hidden";
+      return;
+    }
+    dropNotice.textContent = msg;
+    dropNotice.className = "drop-notice" + (kind ? ` ${kind}` : "");
+  }
+
+  function formatSkippedReason(name) {
+    if (!name) return "无法识别的文件";
+    if (name.startsWith("~$")) return `${name}（Office 临时锁文件）`;
+    const ext = getExt(name);
+    if (LEGACY_OFFICE_TIPS[ext]) {
+      return `${name}（暂不支持 ${ext}，请先另存为 ${LEGACY_OFFICE_TIPS[ext]}）`;
+    }
+    return ext ? `${name}（暂不支持 ${ext} 格式）` : `${name}（不支持文件夹或无扩展名文件）`;
+  }
+
   function appendFiles(fileList) {
     const incoming = Array.from(fileList || []).filter(Boolean);
     if (!incoming.length) return;
@@ -256,10 +285,12 @@
     let added = 0;
     let skipped = 0;
     let duped = 0;
+    const skippedDetails = [];
 
     for (const f of incoming) {
       if (!f.name || f.name.startsWith("~$") || !SUPPORTED_EXTS.has(getExt(f.name))) {
         skipped += 1;
+        if (skippedDetails.length < 3) skippedDetails.push(formatSkippedReason(f.name));
         continue;
       }
       const k = fileKey(f);
@@ -272,26 +303,39 @@
       added += 1;
     }
 
-    state.entities = [];
-    document.getElementById("previewCard").classList.add("hidden");
-    resultBanner.classList.add("hidden");
-    renderFileQueue();
-
     if (added > 0) {
+      state.entities = [];
+      document.getElementById("previewCard").classList.add("hidden");
+      resultBanner.classList.add("hidden");
+      renderFileQueue();
       const notes = [`已添加 ${added} 份文件`];
       if (duped > 0) notes.push(`跳过重复 ${duped} 份`);
-      if (skipped > 0) notes.push(`忽略不支持/临时文件 ${skipped} 份`);
-      setStatus(redactStatus, notes.join("，"), "ok");
+      if (skipped > 0) {
+        notes.push(`已跳过 ${skipped} 份：${skippedDetails.join("；")}${skipped > skippedDetails.length ? "…" : ""}`);
+        setDropNotice(`已跳过不支持的文件：${skippedDetails.join("；")}${skipped > skippedDetails.length ? "…" : ""}`, "warn");
+      } else {
+        setDropNotice("");
+      }
+      setStatus(redactStatus, notes.join("，"), skipped > 0 ? "" : "ok");
     } else if (skipped > 0 && duped === 0) {
-      setStatus(redactStatus, "未找到支持的文件格式（已跳过 ~$ 临时文件或不支持后缀）。", "err");
+      const msg = `未能添加：${skippedDetails.join("；")}${skipped > skippedDetails.length ? "…" : ""}`;
+      setDropNotice(msg, "err");
+      setStatus(redactStatus, msg, "err");
+    } else if (skipped > 0 && duped > 0) {
+      const msg = `未新增文件（重复 ${duped} 份，跳过 ${skipped} 份：${skippedDetails.join("；")}${skipped > skippedDetails.length ? "…" : ""}）`;
+      setDropNotice(msg, "err");
+      setStatus(redactStatus, msg, "err");
     } else if (duped > 0) {
-      setStatus(redactStatus, `所选 ${duped} 份文件已在列表中。`);
+      const msg = `所选 ${duped} 份文件已在列表中，未重复添加。`;
+      setDropNotice(msg, "info");
+      setStatus(redactStatus, msg);
     }
   }
 
   dropzone.addEventListener("click", (e) => {
     if (
       e.target.closest("#fileQueueWrap") ||
+      e.target.closest("#dropNotice") ||
       e.target.closest("#btnPickFolder") ||
       e.target.closest("#btnPickFiles") ||
       e.target.closest("#btnLoadSample")
@@ -346,6 +390,7 @@
     state.entities = [];
     document.getElementById("previewCard").classList.add("hidden");
     resultBanner.classList.add("hidden");
+    setDropNotice("");
     setStatus(redactStatus, "");
     renderFileQueue();
   });
@@ -362,12 +407,27 @@
   // Window-level drag-and-drop protection & overlay
   let dragDepth = 0;
   function hasFiles(e) {
-    return e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files");
+    if (!e.dataTransfer) return false;
+    if (Array.from(e.dataTransfer.types || []).some((t) => String(t).toLowerCase() === "files")) return true;
+    if (e.dataTransfer.items && Array.from(e.dataTransfer.items).some((it) => it.kind === "file")) return true;
+    return Boolean(e.dataTransfer.files && e.dataTransfer.files.length > 0);
+  }
+  function extractDroppedFiles(dt) {
+    if (!dt) return [];
+    if (dt.files && dt.files.length) return Array.from(dt.files);
+    if (dt.items && dt.items.length) {
+      return Array.from(dt.items)
+        .filter((it) => it.kind === "file")
+        .map((it) => (it.getAsFile ? it.getAsFile() : null))
+        .filter(Boolean);
+    }
+    return [];
   }
   window.addEventListener("dragenter", (e) => {
     if (!hasFiles(e)) return;
     if (document.getElementById("tab-restore").classList.contains("active")) return;
     e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
     dragDepth += 1;
     dragOverlay.classList.remove("hidden");
     dropzone.classList.add("dragover");
@@ -375,6 +435,7 @@
   window.addEventListener("dragover", (e) => {
     if (!hasFiles(e)) return;
     e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
   });
   window.addEventListener("dragleave", (e) => {
     if (!hasFiles(e)) return;
@@ -392,8 +453,19 @@
     dragOverlay.classList.add("hidden");
     dropzone.classList.remove("dragover");
     if (document.getElementById("tab-restore").classList.contains("active")) return;
-    if (e.dataTransfer.files && e.dataTransfer.files.length) {
-      appendFiles(e.dataTransfer.files);
+    try {
+      const files = extractDroppedFiles(e.dataTransfer);
+      if (files.length) {
+        appendFiles(files);
+      } else {
+        const msg = "未读取到拖入的文件，请点击“+ 添加文件”选择。";
+        setDropNotice(msg, "err");
+        setStatus(redactStatus, msg, "err");
+      }
+    } catch (err) {
+      const msg = `读取拖入文件失败：${err.message || err}`;
+      setDropNotice(msg, "err");
+      setStatus(redactStatus, msg, "err");
     }
   });
 

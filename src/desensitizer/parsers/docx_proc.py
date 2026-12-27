@@ -1,5 +1,9 @@
-"""Word (.docx) processor covering body, tables, headers, footers, textboxes,
+"""Word (.docx) processor covering body, tables, all headers/footers, textboxes,
 comments, footnotes, endnotes, track changes (w:ins/w:del), and metadata stripping.
+
+Uses single-pass detection caching + canonical company reconciliation + safe
+high-confidence cross-paragraph propagation so reliability is consistent and CPU
+work is cut roughly in half.
 """
 
 from __future__ import annotations
@@ -14,11 +18,15 @@ from docx.table import Table
 from docx.text.paragraph import Paragraph
 from lxml import etree
 
-from desensitizer.engine.detector import detect_entities
+from desensitizer.engine.detector import (
+    apply_reconciliation_to_entities,
+    detect_entities,
+    reconcile_known_entities,
+)
 from desensitizer.engine.presets import effective_options, extract_defined_aliases
 from desensitizer.engine.redactor import RedactionSession, build_restore_pairs, find_restore_spans
 from desensitizer.engine.report import sha256_bytes
-from desensitizer.models import MappingTable, RedactionOptions
+from desensitizer.models import DetectedEntity, MappingTable, RedactionOptions
 from desensitizer.parsers.base import (
     AnalyzeResult,
     ProcessedResult,
@@ -54,11 +62,7 @@ def _iter_table_paragraphs(table: Table) -> Iterator[Tuple[Paragraph, str]]:
             prev_cell_text = cell.text.strip()
 
 
-def _iter_all_paragraphs(doc: Document) -> Iterator[Tuple[Paragraph, str]]:
-    for p in doc.paragraphs:
-        yield p, ""
-    for table in doc.tables:
-        yield from _iter_table_paragraphs(table)
+def _iter_all_headers_footers(doc: Document):
     for section in doc.sections:
         for container in (
             section.header,
@@ -68,21 +72,27 @@ def _iter_all_paragraphs(doc: Document) -> Iterator[Tuple[Paragraph, str]]:
             section.even_page_header,
             section.even_page_footer,
         ):
-            if container is None:
-                continue
-            for p in container.paragraphs:
-                yield p, ""
-            for table in container.tables:
-                yield from _iter_table_paragraphs(table)
+            if container is not None:
+                yield container
+
+
+def _iter_all_paragraphs(doc: Document) -> Iterator[Tuple[Paragraph, str]]:
+    for p in doc.paragraphs:
+        yield p, ""
+    for table in doc.tables:
+        yield from _iter_table_paragraphs(table)
+    for container in _iter_all_headers_footers(doc):
+        for p in container.paragraphs:
+            yield p, ""
+        for table in container.tables:
+            yield from _iter_table_paragraphs(table)
 
 
 def _iter_roots(doc: Document) -> Iterator[etree._Element]:
     seen = set()
     roots: List[etree._Element] = [doc.element.body]
-    for section in doc.sections:
-        for container in (section.header, section.footer):
-            if container is not None:
-                roots.append(container._element)
+    for container in _iter_all_headers_footers(doc):
+        roots.append(container._element)
     for root in roots:
         if id(root) not in seen:
             seen.add(id(root))
@@ -158,18 +168,86 @@ def _extract_docx_aliases(doc: Document) -> Dict[str, str]:
     return extract_defined_aliases("\n".join(chunks))
 
 
-def _collect_replacements(
-    text: str,
+def _para_accepted_nodes(p: Paragraph) -> List[etree._Element]:
+    """Return all non-deleted <w:t> elements in document order (includes <w:ins>, excludes <w:del>)."""
+    out: List[etree._Element] = []
+    for elem in p._p.iter(f"{_W}t"):
+        # Skip any <w:t> nested inside <w:del>
+        parent = elem.getparent()
+        in_del = False
+        while parent is not None and parent is not p._p:
+            if parent.tag == f"{_W}del":
+                in_del = True
+                break
+            parent = parent.getparent()
+        if not in_del:
+            out.append(elem)
+    return out
+
+
+def _scan_all_surfaces_once(
+    doc: Document,
     opts: RedactionOptions,
     aliases: Dict[str, str],
-    sess: RedactionSession,
-    context_hint: str = "",
-) -> List[Tuple[int, int, str]]:
-    entities = detect_entities(text, opts, context_hint=context_hint, extra_aliases=aliases)
-    return [
-        (ent.start, ent.end, sess.get_or_assign(ent.category, ent.value, count_hit=True).placeholder)
-        for ent in sorted(entities, key=lambda e: e.start)
-    ]
+) -> tuple[
+    List[tuple[str, str, List[DetectedEntity], object]],
+    Dict[str, object],
+]:
+    """Pass 1: detect entities ONCE per unique (text, hint) across all DOCX surfaces.
+
+    Includes `<w:ins>` text inside its parent paragraph's logical text so track-change
+    insertions never lose surrounding role/sentence context!
+    """
+    detect_cache: Dict[tuple[str, str], List[DetectedEntity]] = {}
+
+    def _detect_cached(text: str, hint: str = "") -> List[DetectedEntity]:
+        key = (text, hint)
+        res = detect_cache.get(key)
+        if res is None:
+            res = detect_entities(text, opts, context_hint=hint, extra_aliases=aliases)
+            detect_cache[key] = res
+        return res
+
+    para_items: List[tuple[str, str, List[DetectedEntity], object]] = []
+    extra_parts_state: Dict[str, tuple[object, etree._Element, bool]] = {}
+
+    for p, hint in _iter_all_paragraphs(doc):
+        # Use logical accepted text (includes <w:ins>) when paragraph contains track-change inserts
+        has_ins = p._p.find(f".//{_W}ins") is not None
+        if has_ins:
+            nodes = _para_accepted_nodes(p)
+            txt = "".join(n.text or "" for n in nodes)
+            if txt and txt.strip():
+                para_items.append((txt, "", _detect_cached(txt, hint), ("xml_nodes", nodes, None)))
+        else:
+            txt = p.text
+            if txt and txt.strip():
+                para_items.append((txt, "", _detect_cached(txt, hint), ("para", p)))
+
+    for p_elem in _iter_textbox_paragraphs(doc):
+        txt = _xml_text(p_elem)
+        if txt.strip():
+            para_items.append((txt, "[文本框] ", _detect_cached(txt), ("xml", p_elem, False, None)))
+
+    for part in _iter_extra_xml_parts(doc):
+        part_key = str(part.partname)
+        root, is_xml_part = _load_part_xml(part)
+        extra_parts_state[part_key] = (part, root, is_xml_part)
+        for p_elem in root.findall(f".//{_W}p"):
+            txt = _xml_text(p_elem)
+            if txt.strip():
+                para_items.append((txt, "[批注/脚注] ", _detect_cached(txt), ("xml", p_elem, False, part_key)))
+
+    # Scan w:del nodes separately (w:ins nodes inside paragraphs were already scanned with full context)
+    for rev_elem, is_del in _iter_revision_nodes(doc):
+        if not is_del:
+            continue
+        txt = _xml_text(rev_elem, is_del=True)
+        if txt.strip():
+            para_items.append((txt, "[修订] ", _detect_cached(txt), ("xml", rev_elem, True, None)))
+
+    known, trim_map = reconcile_known_entities([ents for _, _, ents, _ in para_items])
+    return para_items, {"known": known, "trim_map": trim_map, "extra_parts": extra_parts_state}
 
 
 def analyze_docx(
@@ -183,28 +261,19 @@ def analyze_docx(
     aliases: Dict[str, str] = dict(shared_aliases or {})
     if opts.auto_extract_aliases:
         aliases.update(_extract_docx_aliases(doc))
+
+    items, state = _scan_all_surfaces_once(doc, opts, aliases)
+    known = state["known"]
+    trim_map = state["trim_map"]
     sess = session or RedactionSession(strategy=opts.strategy)
     hits_before = sess.total_hits
     snippets: List[str] = []
 
-    def _scan(text: str, hint: str = "", label: str = "") -> None:
-        if not text or not text.strip():
-            return
-        entities = detect_entities(text, opts, context_hint=hint, extra_aliases=aliases)
-        redacted = sess.redact_text(text, entities)
+    for txt, label, raw_ents, _ in items:
+        entities = apply_reconciliation_to_entities(txt, raw_ents, opts, known, trim_map)
+        redacted = sess.redact_text(txt, entities)
         if (entities or not label) and len("\n".join(snippets)) < 1200:
             snippets.append(f"{label}{redacted}")
-
-    for p, hint in _iter_all_paragraphs(doc):
-        _scan(p.text, hint=hint)
-    for p_elem in _iter_textbox_paragraphs(doc):
-        _scan(_xml_text(p_elem), label="[文本框] ")
-    for part in _iter_extra_xml_parts(doc):
-        root, _ = _load_part_xml(part)
-        for p_elem in root.findall(f".//{_W}p"):
-            _scan(_xml_text(p_elem), label="[批注/脚注] ")
-    for rev_elem, is_del in _iter_revision_nodes(doc):
-        _scan(_xml_text(rev_elem, is_del=is_del), label="[修订] ")
 
     groups = sess.get_entity_groups()
     return AnalyzeResult(
@@ -230,41 +299,37 @@ def redact_docx(
     aliases: Dict[str, str] = dict(shared_aliases or {})
     if opts.auto_extract_aliases:
         aliases.update(_extract_docx_aliases(doc))
+
+    items, state = _scan_all_surfaces_once(doc, opts, aliases)
+    known = state["known"]
+    trim_map = state["trim_map"]
+    extra_parts_state: Dict[str, tuple[object, etree._Element, bool]] = state["extra_parts"]
+    dirty_parts: set[str] = set()
     sess = session or RedactionSession(strategy=opts.strategy)
     hits_before = sess.total_hits
 
-    for p, hint in _iter_all_paragraphs(doc):
-        if p.text and p.text.strip():
-            reps = _collect_replacements(p.text, opts, aliases, sess, context_hint=hint)
-            if reps:
-                replace_spans_in_runs(p.runs, reps)
+    for txt, _, raw_ents, ref in items:
+        entities = apply_reconciliation_to_entities(txt, raw_ents, opts, known, trim_map)
+        if not entities:
+            continue
+        reps = [
+            (ent.start, ent.end, sess.get_or_assign(ent.category, ent.value, count_hit=True).placeholder)
+            for ent in sorted(entities, key=lambda e: e.start)
+        ]
+        kind = ref[0]
+        if kind == "para":
+            replace_spans_in_runs(ref[1].runs, reps)
+        elif kind == "xml_nodes":
+            replace_spans_in_runs(ref[1], reps)
+        else:
+            _, elem, is_del, part_key = ref
+            replace_spans_in_runs(_xml_text_nodes(elem, is_del=is_del), reps)
+            if part_key is not None:
+                dirty_parts.add(part_key)
 
-    for p_elem in _iter_textbox_paragraphs(doc):
-        text = _xml_text(p_elem)
-        if text.strip():
-            reps = _collect_replacements(text, opts, aliases, sess)
-            if reps:
-                replace_spans_in_runs(_xml_text_nodes(p_elem), reps)
-
-    for part in _iter_extra_xml_parts(doc):
-        root, is_xml_part = _load_part_xml(part)
-        changed = False
-        for p_elem in root.findall(f".//{_W}p"):
-            text = _xml_text(p_elem)
-            if text.strip():
-                reps = _collect_replacements(text, opts, aliases, sess)
-                if reps:
-                    replace_spans_in_runs(_xml_text_nodes(p_elem), reps)
-                    changed = True
-        if changed:
-            _save_part_xml(part, root, is_xml_part)
-
-    for rev_elem, is_del in _iter_revision_nodes(doc):
-        text = _xml_text(rev_elem, is_del=is_del)
-        if text.strip():
-            reps = _collect_replacements(text, opts, aliases, sess)
-            if reps:
-                replace_spans_in_runs(_xml_text_nodes(rev_elem, is_del=is_del), reps)
+    for part_key in dirty_parts:
+        part, root, is_xml_part = extra_parts_state[part_key]
+        _save_part_xml(part, root, is_xml_part)
 
     if opts.strip_metadata:
         _strip_docx_metadata(doc)

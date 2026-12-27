@@ -1,10 +1,16 @@
-"""Plain text (.txt) and Markdown (.md) processor with encoding auto-detection."""
+"""Plain text (.txt) and Markdown (.md) processor with encoding auto-detection
+and canonical entity reconciliation.
+"""
 
 from __future__ import annotations
 
 from typing import Dict, Optional
 
-from desensitizer.engine.detector import detect_entities
+from desensitizer.engine.detector import (
+    apply_reconciliation_to_entities,
+    detect_entities,
+    reconcile_known_entities,
+)
 from desensitizer.engine.presets import effective_options, extract_defined_aliases
 from desensitizer.engine.redactor import RedactionSession, restore_text
 from desensitizer.engine.report import sha256_bytes
@@ -21,6 +27,12 @@ def decode_text_bytes(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def _detect_reconciled(text: str, opts: RedactionOptions, aliases: Dict[str, str]):
+    raw_ents = detect_entities(text, opts, extra_aliases=aliases)
+    known, trim_map = reconcile_known_entities([raw_ents])
+    return apply_reconciliation_to_entities(text, raw_ents, opts, known, trim_map)
+
+
 def analyze_text_file(
     data: bytes,
     options: RedactionOptions,
@@ -34,7 +46,7 @@ def analyze_text_file(
         aliases.update(extract_defined_aliases(text))
     sess = session or RedactionSession(strategy=opts.strategy)
     hits_before = sess.total_hits
-    entities = detect_entities(text, opts, extra_aliases=aliases)
+    entities = _detect_reconciled(text, opts, aliases)
     redacted = sess.redact_text(text, entities)
     groups = sess.get_entity_groups()
     return AnalyzeResult(
@@ -62,7 +74,7 @@ def redact_text_file(
         aliases.update(extract_defined_aliases(text))
     sess = session or RedactionSession(strategy=opts.strategy)
     hits_before = sess.total_hits
-    entities = detect_entities(text, opts, extra_aliases=aliases)
+    entities = _detect_reconciled(text, opts, aliases)
     redacted = sess.redact_text(text, entities)
     out_bytes = redacted.encode("utf-8")
     mapping = sess.build_mapping_table(filename, sha256_bytes(data))

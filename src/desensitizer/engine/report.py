@@ -1,4 +1,6 @@
-"""Compliance audit report builder, post-export residual leak scanner, and HTML renderer."""
+"""Compliance audit report builder, true OOXML-paragraph post-export residual
+leak scanner (also checks raw high-confidence structured PII), and HTML renderer.
+"""
 
 from __future__ import annotations
 
@@ -10,12 +12,41 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List
 
+from lxml import etree
+
 from desensitizer import __version__
 from desensitizer.models import AuditReport, CATEGORY_LABELS, MappingTable, RedactionOptions
 
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _extract_xml_paragraphs(xml_bytes: bytes) -> str:
+    """Join text runs inside each paragraph/cell element so split-run leaks cannot hide."""
+    try:
+        root = etree.fromstring(xml_bytes)
+    except Exception:
+        return xml_bytes.decode("utf-8", errors="ignore")
+    lines: List[str] = []
+    # Word (<w:p>), DrawingML/PPTX (<a:p>), Excel sharedStrings (<si>)
+    para_tags = {"p", "si", "comment", "footnote", "endnote"}
+    text_tags = {"t", "delText"}
+    found_para = False
+    for elem in root.iter():
+        local = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+        if local in para_tags:
+            buf = [
+                sub.text
+                for sub in elem.iter()
+                if (sub.tag.split("}")[-1] if "}" in sub.tag else sub.tag) in text_tags and sub.text
+            ]
+            if buf:
+                lines.append("".join(buf))
+                found_para = True
+    if found_para:
+        return "\n".join(lines)
+    return "".join(elem.text for elem in root.iter() if elem.text)
 
 
 def _extract_searchable_text(output_bytes: bytes, output_filename: str) -> str:
@@ -27,8 +58,20 @@ def _extract_searchable_text(output_bytes: bytes, output_filename: str) -> str:
         try:
             with zipfile.ZipFile(io.BytesIO(output_bytes), "r") as zf:
                 for name in zf.namelist():
-                    if name.endswith(".xml"):
-                        parts.append(zf.read(name).decode("utf-8", errors="ignore"))
+                    low = name.lower()
+                    if low.endswith(".xml") and (
+                        "document" in low
+                        or "header" in low
+                        or "footer" in low
+                        or "comments" in low
+                        or "footnotes" in low
+                        or "endnotes" in low
+                        or "sharedstrings" in low
+                        or "worksheets/sheet" in low
+                        or "slides/slide" in low
+                        or "notesslides/" in low
+                    ):
+                        parts.append(_extract_xml_paragraphs(zf.read(name)))
         except Exception:
             return ""
         return "\n".join(parts)
@@ -51,21 +94,52 @@ def scan_output_for_leaks(
     output_filename: str,
     mapping: MappingTable | None,
 ) -> List[str]:
-    """Post-export residual plaintext leak scan against the session's mapping entries."""
-    if mapping is None or not mapping.entries:
-        return []
+    """Post-export residual plaintext leak scan against BOTH:
+    1) every mapped original value (including across split XML runs!), and
+    2) raw high-confidence structured PII (checksummed ID card, USCC, HKID, Email).
+    """
     searchable = _extract_searchable_text(output_bytes, output_filename)
     if not searchable:
         return []
+
     leaks: List[str] = []
     seen = set()
-    for entry in mapping.entries:
-        orig = entry.original.strip()
-        if len(orig) < 2 or orig in seen:
-            continue
-        seen.add(orig)
-        if orig in searchable:
-            leaks.append(orig)
+
+    if mapping is not None and mapping.entries:
+        # Also prepare a whitespace-collapsed view so PDF cross-line wraps cannot hide leaks
+        compact_pdf = None
+        if Path(output_filename).suffix.lower() == ".pdf":
+            import re as _re
+            compact_pdf = _re.sub(r"\s+", "", searchable)
+        for entry in mapping.entries:
+            orig = entry.original.strip()
+            if len(orig) < 2 or orig in seen:
+                continue
+            if orig in searchable:
+                seen.add(orig)
+                leaks.append(orig)
+            elif compact_pdf is not None and not orig.isascii():
+                import re as _re
+                orig_c = _re.sub(r"\s+", "", orig)
+                if len(orig_c) >= 4 and orig_c in compact_pdf:
+                    seen.add(orig)
+                    leaks.append(orig)
+
+    # Secondary safety net: catch any unmapped structured PII still present in plaintext
+    from desensitizer.engine.detector import _EMAIL_RE, _HKID_RE, _ID_CARD_RE, _USCC_RE, is_valid_cn_id_card
+
+    for m in _ID_CARD_RE.finditer(searchable):
+        v = m.group(1)
+        if v not in seen and is_valid_cn_id_card(v):
+            seen.add(v)
+            leaks.append(v)
+    for pat in (_USCC_RE, _HKID_RE, _EMAIL_RE):
+        for m in pat.finditer(searchable):
+            v = m.group(1).strip()
+            if v not in seen:
+                seen.add(v)
+                leaks.append(v)
+
     return leaks
 
 

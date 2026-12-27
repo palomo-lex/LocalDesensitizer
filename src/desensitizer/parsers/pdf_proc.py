@@ -1,4 +1,7 @@
-"""PDF (.pdf) processor supporting true text-stream redaction, scanned-page OCR, caching, and page progress."""
+"""PDF (.pdf) processor with single-pass rawdict char-to-bbox mapping (replaces slow
+and imprecise `page.search_for`), fast text-only `apply_redactions`, 2-pass canonical
+reconciliation, scanned-page OCR, red-stamp masking, caching, and progress callbacks.
+"""
 
 from __future__ import annotations
 
@@ -9,11 +12,15 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import pymupdf as fitz
 
-from desensitizer.engine.detector import detect_entities
+from desensitizer.engine.detector import (
+    apply_reconciliation_to_entities,
+    detect_entities,
+    reconcile_known_entities,
+)
 from desensitizer.engine.presets import effective_options, extract_defined_aliases
 from desensitizer.engine.redactor import RedactionSession
 from desensitizer.engine.report import sha256_bytes
-from desensitizer.models import RedactionOptions
+from desensitizer.models import DetectedEntity, RedactionOptions
 from desensitizer.parsers.base import AnalyzeResult, ProcessedResult, make_redacted_filename
 from desensitizer.parsers.ocr_proc import _estimate_sub_bbox, detect_red_stamp_bboxes, ocr_image_bytes
 
@@ -26,10 +33,13 @@ _MAX_OCR_CACHE_PAGES = 200
 
 ProgressCallback = Optional[Callable[[int, int, str], None]]
 
-# Bounded in-memory cache so "Scan Preview -> One-click Redact" reuses OCR & stamp results
 _CACHE_LOCK = threading.Lock()
 _OCR_CACHE: "OrderedDict[Tuple[str, int, int], tuple[list, float, float]]" = OrderedDict()
 _STAMP_CACHE: "OrderedDict[Tuple[str, int, int], tuple[list, float, float]]" = OrderedDict()
+
+# Check PyMuPDF graphics redaction constant compatibility
+_NO_IMAGE_REDACT = getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0)
+_NO_GRAPHICS_REDACT = getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0)
 
 
 def _cache_get(cache: OrderedDict, key: Tuple[str, int, int]):
@@ -58,7 +68,6 @@ def _render_page_png(page: fitz.Page, dpi: int = _OCR_RENDER_DPI) -> tuple[bytes
 
 
 def _page_has_substantive_image(page: fitz.Page) -> bool:
-    """Skip tiny header logos/icons so text-only PDFs avoid unnecessary full-page rendering."""
     imgs = page.get_images(full=True)
     if not imgs:
         return False
@@ -80,12 +89,9 @@ def _page_has_substantive_image(page: fitz.Page) -> bool:
 
 
 def _page_has_red_pixels_fast(page: fitz.Page) -> bool:
-    """Cheap 24-DPI RGB thumbnail probe to skip full-page OpenCV stamp detection on pages with no red ink."""
     zoom = 24.0 / 72.0
     pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-    samples = pix.samples
-    # Check strided RGB pixels for red-dominant ink (R>=140, R-G>=55, R-B>=55)
-    mv = memoryview(samples)
+    mv = memoryview(pix.samples)
     total = len(mv)
     hits = 0
     for i in range(0, total - 2, 3):
@@ -95,6 +101,94 @@ def _page_has_red_pixels_fast(page: fitz.Page) -> bool:
             if hits >= 6:
                 return True
     return False
+
+
+def _extract_page_chars(page: fitz.Page) -> tuple[str, List[Optional[Tuple[float, float, float, float]]]]:
+    """Extract exact page text + parallel per-character bbox list in a single C call.
+
+    Joins CJK-to-CJK single line breaks (e.g. wrapped company names or addresses) so
+    entities broken across two PDF lines are detected and redacted across BOTH lines!
+    """
+    raw = page.get_text("rawdict")
+    chars: List[str] = []
+    bboxes: List[Optional[Tuple[float, float, float, float]]] = []
+    for block in raw.get("blocks", ()):
+        if block.get("type", 0) != 0:
+            continue
+        lines = block.get("lines", ())
+        for l_idx, line in enumerate(lines):
+            line_chars: List[str] = []
+            line_bbs: List[Optional[Tuple[float, float, float, float]]] = []
+            for span in line.get("spans", ()):
+                for ch in span.get("chars", ()):
+                    c = ch.get("c", "")
+                    if not c:
+                        continue
+                    bb = ch.get("bbox")
+                    line_chars.append(c)
+                    line_bbs.append((float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])) if bb else None)
+            if not line_chars:
+                continue
+            if l_idx > 0 and chars:
+                prev_c = chars[-1]
+                next_c = line_chars[0]
+                is_cjk_wrap = (
+                    "\u4e00" <= prev_c <= "\u9fff"
+                    and ("\u4e00" <= next_c <= "\u9fff" or next_c.isdigit() or ("A" <= next_c <= "Z"))
+                ) or (
+                    prev_c.isdigit()
+                    and "\u4e00" <= next_c <= "\u9fff"
+                )
+                if not is_cjk_wrap:
+                    chars.append("\n")
+                    bboxes.append(None)
+            chars.extend(line_chars)
+            bboxes.extend(line_bbs)
+        chars.append("\n")
+        bboxes.append(None)
+    return "".join(chars), bboxes
+
+
+def _span_to_line_rects(
+    bboxes: List[Optional[Tuple[float, float, float, float]]],
+    start: int,
+    end: int,
+) -> List[fitz.Rect]:
+    """Merge per-character bboxes for [start, end) into minimal per-line fitz.Rects."""
+    rects: List[fitz.Rect] = []
+    cur: Optional[List[float]] = None
+    for idx in range(max(0, start), min(end, len(bboxes))):
+        bb = bboxes[idx]
+        if bb is None:
+            if cur is not None:
+                rects.append(fitz.Rect(cur[0], cur[1], cur[2], cur[3]))
+                cur = None
+            continue
+        x0, y0, x1, y1 = bb
+        if x1 <= x0 or y1 <= y0:
+            continue
+        if cur is None:
+            cur = [x0, y0, x1, y1]
+        else:
+            # New line if vertical center jumped significantly
+            cur_cy = (cur[1] + cur[3]) * 0.5
+            new_cy = (y0 + y1) * 0.5
+            line_h = max(cur[3] - cur[1], y1 - y0, 1.0)
+            if abs(new_cy - cur_cy) > line_h * 0.6:
+                rects.append(fitz.Rect(cur[0], cur[1], cur[2], cur[3]))
+                cur = [x0, y0, x1, y1]
+            else:
+                if x0 < cur[0]:
+                    cur[0] = x0
+                if y0 < cur[1]:
+                    cur[1] = y0
+                if x1 > cur[2]:
+                    cur[2] = x1
+                if y1 > cur[3]:
+                    cur[3] = y1
+    if cur is not None:
+        rects.append(fitz.Rect(cur[0], cur[1], cur[2], cur[3]))
+    return rects
 
 
 def _get_cached_ocr(
@@ -163,11 +257,14 @@ def analyze_pdf(
 
     try:
         total_pages = len(doc)
-        # Extract text once per page and reuse for alias scanning, scanned-page detection, and entity detection
         page_texts = [p.get_text("text") for p in doc]
         aliases: Dict[str, str] = dict(shared_aliases or {})
         if opts.auto_extract_aliases:
             aliases.update(extract_defined_aliases("\n".join(page_texts)))
+
+        # Pass 1: detect once per page + collect for canonical reconciliation
+        page_records: List[tuple[int, bool, str, List[DetectedEntity], list]] = []
+        all_raw_lists: List[List[DetectedEntity]] = []
 
         for page_idx, page in enumerate(doc, start=1):
             text = page_texts[page_idx - 1]
@@ -180,14 +277,30 @@ def analyze_pdf(
                 if opts.enable_ocr:
                     ocr_pages += 1
                     boxes, _, _, _ = _get_cached_ocr(doc_hash, page_idx, page)
+                    box_ents = []
                     for box in boxes:
-                        entities = detect_entities(box.text, opts, extra_aliases=aliases)
-                        redacted = sess.redact_text(box.text, entities)
-                        if len("\n".join(snippets)) < 1200:
-                            snippets.append(redacted)
+                        ents = detect_entities(box.text, opts, extra_aliases=aliases)
+                        box_ents.append((box.text, ents))
+                        all_raw_lists.append(ents)
+                    page_records.append((page_idx, True, "", [], box_ents))
             else:
-                entities = detect_entities(text, opts, extra_aliases=aliases)
-                redacted = sess.redact_text(text, entities)
+                ents = detect_entities(text, opts, extra_aliases=aliases)
+                all_raw_lists.append(ents)
+                page_records.append((page_idx, False, text, ents, []))
+
+        known, trim_map = reconcile_known_entities(all_raw_lists)
+
+        # Pass 2: fast reconciliation merge (zero re-running jieba/regexes)
+        for _, is_scanned, text, raw_ents, box_ents in page_records:
+            if is_scanned:
+                for btxt, bents in box_ents:
+                    ents = apply_reconciliation_to_entities(btxt, bents, opts, known, trim_map)
+                    redacted = sess.redact_text(btxt, ents)
+                    if len("\n".join(snippets)) < 1200:
+                        snippets.append(redacted)
+            else:
+                ents = apply_reconciliation_to_entities(text, raw_ents, opts, known, trim_map)
+                redacted = sess.redact_text(text, ents)
                 if len("\n".join(snippets)) < 1200:
                     snippets.append(redacted)
     finally:
@@ -224,27 +337,61 @@ def redact_pdf(
 
     try:
         total_pages = len(doc)
-        page_texts = [p.get_text("text") for p in doc]
-        aliases: Dict[str, str] = dict(shared_aliases or {})
-        if opts.auto_extract_aliases:
-            aliases.update(extract_defined_aliases("\n".join(page_texts)))
+        # Single-pass rawdict extraction for text pages (replaces slow search_for!)
+        page_entries: List[tuple[int, fitz.Page, bool, str, List[Optional[Tuple[float, float, float, float]]]]] = []
+        all_texts: List[str] = []
 
         for page_idx, page in enumerate(doc, start=1):
-            text = page_texts[page_idx - 1]
+            text, char_bboxes = _extract_page_chars(page)
             is_scanned = len(text.strip()) < _TEXT_PAGE_MIN_CHARS and _page_has_substantive_image(page)
+            page_entries.append((page_idx, page, is_scanned, text, char_bboxes))
+            if not is_scanned:
+                all_texts.append(text)
+
+        aliases: Dict[str, str] = dict(shared_aliases or {})
+        if opts.auto_extract_aliases and all_texts:
+            # Use PyMuPDF's native line-broken text for ^-anchored Definitions-table regexes
+            alias_texts = [p.get_text("text") for p in doc]
+            aliases.update(extract_defined_aliases("\n".join(alias_texts)))
+
+        # Pass 1: detect entities once per page
+        raw_per_page: List[tuple[list, list]] = []
+        all_raw_lists: List[List[DetectedEntity]] = []
+
+        for page_idx, page, is_scanned, text, char_bboxes in page_entries:
             if progress_cb:
                 tag = " (OCR)" if (is_scanned and opts.enable_ocr) else ""
                 progress_cb(page_idx, total_pages, f"第 {page_idx}/{total_pages} 页{tag}")
 
             if is_scanned:
                 if not opts.enable_ocr:
-                    all_redacted_text.append(f"--- 第 {page_idx} 页（扫描页，未启用 OCR） ---")
+                    raw_per_page.append(([], []))
                     continue
                 ocr_pages += 1
                 boxes, sx, sy, png_bytes = _get_cached_ocr(doc_hash, page_idx, page)
-                page_lines: List[str] = []
+                box_ents = []
                 for box in boxes:
-                    entities = detect_entities(box.text, opts, extra_aliases=aliases)
+                    ents = detect_entities(box.text, opts, extra_aliases=aliases)
+                    box_ents.append((box, ents))
+                    all_raw_lists.append(ents)
+                raw_per_page.append((box_ents, [sx, sy, png_bytes]))
+            else:
+                ents = detect_entities(text, opts, extra_aliases=aliases)
+                all_raw_lists.append(ents)
+                raw_per_page.append((ents, []))
+
+        known, trim_map = reconcile_known_entities(all_raw_lists)
+
+        # Pass 2: apply exact span bboxes + fast apply_redactions flags
+        for (page_idx, page, is_scanned, text, char_bboxes), (raw_ents, ocr_meta) in zip(page_entries, raw_per_page):
+            if is_scanned:
+                if not opts.enable_ocr:
+                    all_redacted_text.append(f"--- 第 {page_idx} 页（扫描页，未启用 OCR） ---")
+                    continue
+                sx, sy, png_bytes = ocr_meta
+                page_lines: List[str] = []
+                for box, bents in raw_ents:
+                    entities = apply_reconciliation_to_entities(box.text, bents, opts, known, trim_map)
                     if not entities:
                         page_lines.append(box.text)
                         continue
@@ -281,17 +428,14 @@ def redact_pdf(
                 page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
                 all_redacted_text.append(f"--- 第 {page_idx} 页 (OCR) ---\n" + "\n".join(page_lines))
             else:
-                entities = detect_entities(text, opts, extra_aliases=aliases)
+                entities = apply_reconciliation_to_entities(text, raw_ents, opts, known, trim_map)
                 redacted_page_text = sess.redact_text(text, entities)
                 all_redacted_text.append(f"--- 第 {page_idx} 页 ---\n" + redacted_page_text)
 
-                seen_values = set()
+                has_text_redact = False
                 for ent in entities:
-                    if ent.value in seen_values:
-                        continue
-                    seen_values.add(ent.value)
                     entry = sess.get_or_assign(ent.category, ent.value, count_hit=False)
-                    rects = page.search_for(ent.value)
+                    rects = _span_to_line_rects(char_bboxes, ent.start, ent.end)
                     for rect in rects:
                         page.add_redact_annot(
                             rect,
@@ -300,6 +444,8 @@ def redact_pdf(
                             text_color=(1, 1, 1),
                             fontsize=7,
                         )
+                        has_text_redact = True
+
                 page_has_stamp = False
                 if opts.mask_red_stamps and _page_has_substantive_image(page) and _page_has_red_pixels_fast(page):
                     stamps, ssx, ssy = _get_cached_stamps(doc_hash, page_idx, page, dpi=_STAMP_RENDER_DPI)
@@ -314,10 +460,15 @@ def redact_pdf(
                         )
                         stamp_count += 1
                         page_has_stamp = True
+
                 if page_has_stamp:
                     page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
-                elif seen_values:
-                    page.apply_redactions()
+                elif has_text_redact:
+                    # Fast path: skip full-page image & vector-graphics scanning on text-only redactions
+                    try:
+                        page.apply_redactions(images=_NO_IMAGE_REDACT, graphics=_NO_GRAPHICS_REDACT)
+                    except TypeError:
+                        page.apply_redactions()
 
         if opts.strip_metadata:
             try:

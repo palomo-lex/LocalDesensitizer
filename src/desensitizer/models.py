@@ -130,6 +130,7 @@ class DetectedEntity(BaseModel):
     start: int
     end: int
     source: str = "rule"
+    confidence: str = "high"
 
 
 class EntityGroup(BaseModel):

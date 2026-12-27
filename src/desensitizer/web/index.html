@@ -41,14 +41,14 @@
       <div class="card main-card">
         <!-- 拖拽区 + 批量文件列表（一体化） -->
         <div id="dropzone" class="dropzone">
-          <input id="fileInput" type="file" multiple accept=".docx,.xlsx,.pptx,.pdf,.txt,.md,.png,.jpg,.jpeg,.bmp,.webp,.tif,.tiff" hidden>
+          <input id="fileInput" type="file" multiple accept=".doc,.docx,.xlsx,.pptx,.pdf,.txt,.md,.png,.jpg,.jpeg,.bmp,.webp,.tif,.tiff" hidden>
           <input id="folderInput" type="file" webkitdirectory multiple hidden>
 
           <div class="dz-main">
             <div class="dz-icon">📄</div>
             <div class="dz-copy">
               <div class="dz-title">拖拽文件到这里（支持持续追加），或点击选择</div>
-              <div class="dz-desc">Word (.docx) · Excel (.xlsx) · PPT (.pptx) · PDF (含扫描件 OCR) · 文本 (.txt/.md) · 图片</div>
+              <div class="dz-desc">Word (.docx / .doc) · Excel (.xlsx) · PPT (.pptx) · PDF (含扫描件 OCR) · 文本 (.txt/.md) · 图片</div>
             </div>
             <div class="dz-tools">
               <button type="button" id="btnLoadSample" class="btn ghost small" title="载入一份虚构的股权转让协议样本，立即体验完整流程">示例合同</button>
@@ -56,6 +56,8 @@
               <button type="button" id="btnPickFolder" class="btn ghost small">📁 选择文件夹</button>
             </div>
           </div>
+
+          <div id="dropNotice" class="drop-notice hidden"></div>
 
           <div id="fileQueueWrap" class="file-queue-wrap hidden">
             <div class="file-queue-bar">
@@ -239,14 +241,14 @@
 
         <div class="card restore-card">
           <h2>方式 B：还原文件</h2>
-          <p class="muted">上传 AI 修改后的脱敏文档（.docx / .xlsx / .pptx / .txt / .md），按映射表批量替换回真实名称并导出新文件（不覆盖原文件）。</p>
+          <p class="muted">上传 AI 修改后的脱敏文档（.doc / .docx / .xlsx / .pptx / .txt / .md），按映射表批量替换回真实名称并导出新文件（不覆盖原文件）。</p>
           <div id="restoreFileDrop" class="restore-file-box" tabindex="0">
-            <input id="restoreFileInput" type="file" accept=".docx,.xlsx,.pptx,.txt,.md" hidden>
+            <input id="restoreFileInput" type="file" accept=".doc,.docx,.xlsx,.pptx,.txt,.md" hidden>
             <div class="restore-drop-inner">
               <span class="mini-drop-icon">📄</span>
               <div>
                 <div id="restoreFileText" class="mini-drop-text">拖拽待还原文件到这里，或点击选择</div>
-                <div class="mini-drop-sub">支持 .docx / .xlsx / .pptx / .txt / .md</div>
+                <div class="mini-drop-sub">支持 .doc / .docx / .xlsx / .pptx / .txt / .md</div>
               </div>
             </div>
           </div>
