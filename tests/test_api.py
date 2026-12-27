@@ -109,3 +109,13 @@ def test_start_server_with_none_stdio():
             server.should_exit = True
         sys.stdout = orig_out
         sys.stderr = orig_err
+
+
+def test_desktop_allows_downloads():
+    """Ensure main.py enables pywebview ALLOW_DOWNLOADS so SaveFileDialog works."""
+    from pathlib import Path
+
+    main_src = (
+        Path(__file__).resolve().parents[1] / "src" / "desensitizer" / "main.py"
+    ).read_text(encoding="utf-8")
+    assert 'webview.settings["ALLOW_DOWNLOADS"] = True' in main_src

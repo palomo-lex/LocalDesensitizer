@@ -99,6 +99,9 @@ def main() -> None:
         # Overlap pywebview (.NET CLR / WebView2) import with uvicorn startup
         import webview
 
+        # Allow native SaveFileDialog downloads in Edge WebView2 (disabled by default)
+        webview.settings["ALLOW_DOWNLOADS"] = True
+
         if not wait_for_server(url):
             raise RuntimeError(f"本地服务启动失败：{url}")
         webview.create_window(

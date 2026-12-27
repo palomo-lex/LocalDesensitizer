@@ -467,15 +467,20 @@
     return asciiMatch ? asciiMatch[1] : fallback;
   }
 
+  let activeDownloadUrl = null;
   function triggerDownload(blob, filename) {
+    if (activeDownloadUrl) {
+      URL.revokeObjectURL(activeDownloadUrl);
+      activeDownloadUrl = null;
+    }
     const url = URL.createObjectURL(blob);
+    activeDownloadUrl = url;
     const a = document.createElement("a");
     a.href = url;
     a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   // Elapsed timer & cooperative cancel helpers
@@ -791,10 +796,10 @@
       const hasWarn = !scanOk || skipped.length > 0;
       resultBanner.className = "result-banner" + (hasWarn ? " warn" : "");
       resultBanner.querySelector(".result-icon").textContent = hasWarn ? "⚠️" : "✅";
-      resultTitle.textContent = `已导出：${outName}（成功 ${okCount} 份` +
+      resultTitle.textContent = `已生成交付包：${outName}（成功 ${okCount} 份` +
         (skipped.length ? ` / 跳过 ${skipped.length} 份` : "") +
         ` · 共替换 ${hits} 处 · 二次复扫${scanOk ? "通过" : "建议人工复核"}）`;
-      let desc = `交付包内含：${extras.join("、")}。原始文件未被修改。`;
+      let desc = `请在弹出窗口中选择保存位置（也可点击右侧“再次下载”）。包内含：${extras.join("、")}。原始文件未被修改。`;
       if (skipped.length) {
         desc += ` 已跳过：${skipped.map((s) => `${s.filename}（${s.reason}）`).join("；")}`;
       }
@@ -957,7 +962,7 @@
       const outName = parseFilenameFromHeader(resp.headers.get("Content-Disposition"), "已还原文件");
       const count = resp.headers.get("X-Replacements-Count") || "0";
       triggerDownload(blob, outName);
-      setStatus(status, `导出成功：${outName}（替换 ${count} 处）`, "ok");
+      setStatus(status, `已生成还原文件：${outName}（替换 ${count} 处，请在弹出窗口中选择保存位置）`, "ok");
     } catch (err) {
       setStatus(status, `还原出错：${err.message}`, "err");
     }
